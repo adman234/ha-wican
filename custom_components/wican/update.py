@@ -363,106 +363,146 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
             firmware_filename: Original filename from GitHub release (e.g., wican-fw_obd_pro_v445p.bin)
 
         """
-        # Get device connection info
-        device_host = (
-            self.config_entry.runtime_data.device_host
-            or self.config_entry.data.get("host")
-            or self.config_entry.data.get("mdns")
-        )
-
-        if not device_host:
-            # Fallback to IP
-            device_ip = self.config_entry.runtime_data.device_ip
-            if device_ip:
-                device_host = f"http://{device_ip}"
-
-        if not device_host:
+        urls = self._ota_endpoint_candidates()
+        if not urls:
             raise FirmwareUploadError(
                 translation_domain=DOMAIN,
                 translation_key="device_unreachable",
             )
 
-        # Ensure http:// prefix
-        if not device_host.startswith(("http://", "https://")):
-            device_host = f"http://{device_host}"
-
-        url = f"{device_host.rstrip('/')}{OTA_ENDPOINT}"
-        _LOGGER.debug("Uploading firmware %s (%d bytes) to %s", firmware_filename, len(firmware_data), url)
-
         # Get the session without timeout/connector limits that might interfere
         session = async_get_clientsession(self.hass, verify_ssl=False)
 
-        try:
-            # Attempt 1: regular multipart upload (may use chunked transfer encoding).
-            # Now that device firmware supports multipart+chunked, prefer this simpler path.
+        last_error: Exception | None = None
+        for url in urls:
+            _LOGGER.debug(
+                "Uploading firmware %s (%d bytes) to %s",
+                firmware_filename,
+                len(firmware_data),
+                url,
+            )
             try:
-                async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
-                    form_data = aiohttp.FormData()
-                    form_data.add_field(
-                        OTA_FORM_FIELD,
-                        firmware_data,
-                        filename=firmware_filename,
-                        content_type="application/octet-stream",
-                    )
-
-                    response = await session.post(
-                        url,
-                        data=form_data,
-                        headers={
-                            "Accept": "*/*",
-                            "Connection": "keep-alive",
-                        },
-                    )
-                    response.raise_for_status()
-                    await response.text()
+                await self._async_post_firmware(session, url, firmware_data, firmware_filename)
             except (TimeoutError, aiohttp.ClientError) as err:
-                # Attempt 2: fallback to fixed Content-Length multipart body.
-                # Useful for devices/firmwares that still struggle with chunked uploads.
-                _LOGGER.warning(
-                    "Initial firmware upload attempt failed (%s). Retrying with fixed Content-Length multipart body.",
-                    err,
-                )
+                last_error = err
+                _LOGGER.warning("Firmware upload to %s failed: %s", url, err)
+                continue
 
-                boundary = f"----wican-ha-{secrets.token_hex(16)}"
-                header = (
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="{OTA_FORM_FIELD}"; filename="{firmware_filename}"\r\n'
-                    "Content-Type: application/octet-stream\r\n"
-                    "\r\n"
-                ).encode()
-                footer = f"\r\n--{boundary}--\r\n".encode()
-                body = header + firmware_data + footer
+            _LOGGER.info("Firmware uploaded successfully to device at %s", url)
+            return
 
-                _LOGGER.debug(
-                    "Firmware multipart body size: %d bytes (boundary=%s)",
-                    len(body),
-                    boundary,
-                )
-
-                async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
-                    response = await session.post(
-                        url,
-                        data=body,
-                        headers={
-                            "Accept": "*/*",
-                            "Connection": "keep-alive",
-                            "Content-Type": f"multipart/form-data; boundary={boundary}",
-                            "Content-Length": str(len(body)),
-                        },
-                    )
-                    response.raise_for_status()
-                    await response.text()
-
-            _LOGGER.info("Firmware uploaded successfully to device")
-
-        except TimeoutError as err:
+        if isinstance(last_error, TimeoutError):
             raise FirmwareUploadError(
                 "Timeout uploading firmware to device",
-            ) from err
-        except aiohttp.ClientError as err:
-            raise FirmwareUploadError(
-                f"Failed to upload firmware to device: {err}",
-            ) from err
+            ) from last_error
+
+        raise FirmwareUploadError(
+            f"Failed to upload firmware to device: {last_error}",
+        ) from last_error
+
+    def _ota_endpoint_candidates(self) -> list[str]:
+        """Return the ordered OTA URLs to try for this device.
+
+        The stored host is a literal IP captured at discovery, so it goes stale
+        whenever DHCP moves the device. Try the address the device most recently
+        contacted us from first, then the stored host, and finally the mDNS name,
+        which does not change with the lease.
+        """
+        runtime = self.config_entry.runtime_data
+        data = self.config_entry.data
+
+        candidates = (
+            runtime.device_ip,
+            runtime.cached_resolved_ip,
+            runtime.device_host,
+            data.get("host"),
+            data.get("mdns"),
+        )
+
+        urls: list[str] = []
+        for candidate in candidates:
+            if not candidate:
+                continue
+            base = str(candidate).strip()
+            if not base.startswith(("http://", "https://")):
+                base = f"http://{base}"
+            url = f"{base.rstrip('/')}{OTA_ENDPOINT}"
+            if url not in urls:
+                urls.append(url)
+        return urls
+
+    async def _async_post_firmware(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        firmware_data: bytes,
+        firmware_filename: str,
+    ) -> None:
+        """Upload the image to one OTA endpoint, raising if it does not take."""
+        # Attempt 1: regular multipart upload (may use chunked transfer encoding).
+        # Now that device firmware supports multipart+chunked, prefer this simpler path.
+        try:
+            async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
+                form_data = aiohttp.FormData()
+                form_data.add_field(
+                    OTA_FORM_FIELD,
+                    firmware_data,
+                    filename=firmware_filename,
+                    content_type="application/octet-stream",
+                )
+
+                response = await session.post(
+                    url,
+                    data=form_data,
+                    headers={
+                        "Accept": "*/*",
+                        "Connection": "keep-alive",
+                    },
+                )
+                response.raise_for_status()
+                await response.text()
+        except aiohttp.ClientConnectorError:
+            # Nothing answered at this address. The fixed Content-Length retry
+            # below only helps a device that is reachable but mishandles chunked
+            # bodies, so skip it and let the caller try the next candidate.
+            raise
+        except (TimeoutError, aiohttp.ClientError) as err:
+            # Attempt 2: fallback to fixed Content-Length multipart body.
+            # Useful for devices/firmwares that still struggle with chunked uploads.
+            _LOGGER.warning(
+                "Initial firmware upload attempt failed (%s). Retrying with fixed Content-Length multipart body.",
+                err,
+            )
+
+            boundary = f"----wican-ha-{secrets.token_hex(16)}"
+            header = (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{OTA_FORM_FIELD}"; filename="{firmware_filename}"\r\n'
+                "Content-Type: application/octet-stream\r\n"
+                "\r\n"
+            ).encode()
+            footer = f"\r\n--{boundary}--\r\n".encode()
+            body = header + firmware_data + footer
+
+            _LOGGER.debug(
+                "Firmware multipart body size: %d bytes (boundary=%s)",
+                len(body),
+                boundary,
+            )
+
+            async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
+                response = await session.post(
+                    url,
+                    data=body,
+                    headers={
+                        "Accept": "*/*",
+                        "Connection": "keep-alive",
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "Content-Length": str(len(body)),
+                    },
+                )
+                response.raise_for_status()
+                await response.text()
 
 
 

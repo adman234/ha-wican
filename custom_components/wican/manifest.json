@@ -4,6 +4,11 @@
     "codeowners": ["@jay-oswald"],
     "config_flow": true,
     "dependencies": ["webhook"],
+    "dhcp": [
+        {
+            "registered_devices": true
+        }
+    ],
     "documentation": "https://github.com/adman234/ha-wican",
     "integration_type": "device",
     "iot_class": "local_push",

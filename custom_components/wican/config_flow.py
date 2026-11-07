@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from ipaddress import IPv4Address, IPv6Address
 
     from homeassistant.data_entry_flow import FlowResult
+    from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
     from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 _LOGGER = logging.getLogger(__name__)
@@ -123,13 +124,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             unique_id = f"{base_id}-{host}:{port}"
             _LOGGER.debug("Using hostname-based unique_id: %s", unique_id)
 
-        await self.async_set_unique_id(unique_id)
-        self._abort_if_unique_id_configured()
-
         # Store mdns/host for setup to attempt webhook registration later
         mdns_target = hostname or host
         mdns_url = _format_http_url(mdns_target, port)
         host_url = _format_http_url(host_ip or host, port)
+
+        await self.async_set_unique_id(unique_id)
+        # Pass the freshly seen address through: the stored host is a literal IP
+        # captured at first discovery, so without this it stays pointed at
+        # whatever lease the device happened to hold back then.
+        self._abort_if_unique_id_configured(
+            updates=_connection_updates(host_url, host_ip or host, mdns_url),
+        )
 
         _LOGGER.info("WiCAN discovered via Zeroconf: name=%s hostname=%s url=%s", name, hostname, mdns_url)
 
@@ -186,6 +192,29 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
+    async def async_step_dhcp(self, discovery_info: DhcpServiceInfo) -> FlowResult:
+        """Correct a configured device's address when DHCP moves it.
+
+        Zeroconf only re-announces when the device chooses to, so a device that
+        quietly takes a new lease can leave the stored host pointing at an
+        address nothing answers on. This does not onboard anything: setup still
+        goes through zeroconf, which carries the TXT records needed to build an
+        entry.
+        """
+        mac = (discovery_info.macaddress or "").replace(":", "").replace("-", "").lower()
+        if not mac:
+            return self.async_abort(reason="no_mac")
+
+        await self.async_set_unique_id(mac)
+
+        host_url = _format_http_url(discovery_info.ip, None)
+        self._abort_if_unique_id_configured(
+            updates=_connection_updates(host_url, discovery_info.ip, None),
+        )
+
+        # Unknown device: leave onboarding to zeroconf.
+        return self.async_abort(reason="not_wican")
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
@@ -215,6 +244,20 @@ class WiCANOptionsFlow(config_entries.OptionsFlow):
             },
         )
         return self.async_show_form(step_id="init", data_schema=data_schema)
+
+
+def _connection_updates(
+    host_url: str | None,
+    ip: str | None,
+    mdns_url: str | None,
+) -> dict[str, str]:
+    """Build the entry.data updates that point an entry at a seen address.
+
+    Only non-empty values are included, so a discovery that carries no mDNS name
+    cannot blank an existing one.
+    """
+    updates = {CONF_HOST: host_url, "ip": ip, "mdns": mdns_url}
+    return {key: value for key, value in updates.items() if value}
 
 
 def _format_http_url(address: str | None, port: int | None) -> str | None:
