@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ha-wican"
-version = "1.0.0"
-description = "Home Assistant integration for WiCAN device"
+version = "3.0.0"
+description = "Home Assistant integration for MeatPi devices (WiCAN, ESPNetlink, ...)"
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "MIT"}
 authors = [
     {name = "MeatPi Electronics", email = "info@meatpi.com"}
 ]
-keywords = ["homeassistant", "wican", "can-bus", "automotive"]
+keywords = ["homeassistant", "meatpi", "wican", "espnetlink", "can-bus", "automotive"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -20,6 +20,7 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Home Automation",
 ]
 
@@ -52,6 +53,7 @@ markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "integration: marks tests as integration tests",
     "unit: marks tests as unit tests",
+    "real_webhook_registration: runs the real webhook registration instead of the conftest mock",
 ]
 filterwarnings = [
     # Custom integration warnings can be added here
@@ -86,6 +88,34 @@ exclude_lines = [
 ]
 precision = 2
 show_missing = true
+
+[tool.mypy]
+# Strict typing gate for the Platinum quality-scale rule: full strict mode
+# with normal import following (HA core and aiohttp ship type information,
+# so nothing is silently reduced to Any). Run with:
+#   python -m mypy custom_components/wican
+python_version = "3.14"
+strict = true
+follow_imports = "normal"
+warn_unused_ignores = true
+files = ["custom_components/wican"]
+
+[[tool.mypy.overrides]]
+# Home Assistant re-exports platform base classes from the component
+# package roots (the supported import paths) without listing them in
+# __all__, which strict mode rejects as implicit re-exports.
+module = [
+    "homeassistant.components.button",
+    "homeassistant.components.device_tracker",
+]
+implicit_reexport = true
+
+[[tool.mypy.overrides]]
+# Home Assistant aliases voluptuous to probatio at runtime (2026.9+) and
+# annotates with probatio types from 2026.10; the separately installed
+# voluptuous package no longer describes the objects `vol` resolves to.
+module = ["voluptuous", "voluptuous.*"]
+follow_imports = "skip"
 
 [tool.ruff]
 line-length = 120

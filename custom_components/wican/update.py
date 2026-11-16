@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import aiohttp
 from homeassistant.components.update import (
@@ -26,10 +27,11 @@ from .const import (
     GITHUB_API_TIMEOUT,
     GITHUB_OWNER,
     GITHUB_REPO,
-    OTA_ENDPOINT,
     OTA_FORM_FIELD,
+    OTA_LEGACY_ENDPOINT,
+    OTA_V6_ENDPOINT,
 )
-from .entity import WiCANEntity
+from .entity import MeatPiEntity
 from .exceptions import (
     FirmwareDownloadError,
     FirmwareUploadError,
@@ -40,23 +42,43 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-    from . import WiCANConfigEntry
+    from . import MeatPiConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 1  # Only one update at a time
 
 
+def _looks_like_release(version: str) -> bool:
+    """Return True when the version resembles a release tag rather than a SHA.
+
+    Preconditioning release tags look like "4.20_eb-0.1.2-beta"; a build from
+    a branch reports the abbreviated commit it was built from, e.g. "6bfd385".
+    """
+    return bool(re.match(r"^\d+\.\d+", version.strip()))
+
+
+def _tag_version(release: dict[str, Any] | None) -> str:
+    """Version part of a release's tag, null-safe and prefix-insensitive.
+
+    GitHub can hand back ``"tag_name": null``, and a maintainer may tag
+    ``V4.45`` — neither must break the update entity's properties.
+    """
+    if not release:
+        return ""
+    return str(release.get("tag_name") or "").lstrip("vV")
+
+
 async def async_setup_entry(
     _hass: HomeAssistant,
-    entry: WiCANConfigEntry,
+    entry: MeatPiConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up WiCAN update entity."""
-    async_add_entities([WiCANUpdateEntity(entry)])
+    async_add_entities([MeatPiUpdateEntity(entry)])
 
 
-class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
+class MeatPiUpdateEntity(MeatPiEntity, UpdateEntity):
     """Representation of WiCAN firmware update entity."""
 
     __slots__ = ("_github_coordinator", "_update_in_progress")
@@ -67,16 +89,20 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
         | UpdateEntityFeature.PROGRESS
     )
 
-    def __init__(self, config_entry: WiCANConfigEntry) -> None:
+    def __init__(self, config_entry: MeatPiConfigEntry) -> None:
         """Initialize the update entity."""
         # Create entity description for parent class
         entity_description = UpdateEntityDescription(
             key="firmware",
-            name="Firmware",
+            translation_key="firmware",
             device_class=UpdateDeviceClass.FIRMWARE,
         )
         super().__init__(config_entry, entity_description)
-        self._attr_title = "WiCAN Firmware"
+        # The update dialog's software name: use the product, not the brand
+        # of one product line (an ESPNetlink is not "WiCAN Firmware").
+        self._attr_title = (
+            f"{config_entry.runtime_data.device_profile.model} Firmware"
+        )
         self._github_coordinator = config_entry.runtime_data.github_coordinator
         self._update_in_progress = False
 
@@ -84,30 +110,47 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
         """Handle WiCAN webhook event.
 
         Update entity doesn't need webhook events - version info comes from coordinator.
-        This is required by WiCANEntity base class.
+        This is required by MeatPiEntity base class.
         """
         # No action needed - version info updated via coordinator
 
     @property
     def installed_version(self) -> str | None:
-        """Return the installed firmware version."""
-        # git_version carries the full build string ("v4.20_eb-0.1.2-beta").
-        # fw_version is built with sscanf("v%ld.%ld") and collapses every
-        # preconditioning build to "4.20", so it cannot identify a release.
-        status = self.coordinator.data.get("status", {})
-        version = status.get("git_version") or self.config_entry.data.get("git_version")
-        if not version:
+        """Return the installed firmware version.
+
+        Fork: git_version carries the full build string ("v4.20_eb-0.1.2-beta").
+        fw_version is built with sscanf("v%ld.%ld") and collapses every
+        preconditioning build to "4.20", so it cannot identify a release.
+        """
+        data = self.coordinator.data or {}
+        status = data.get("status", {})
+        version = status.get("git_version") if isinstance(status, dict) else None
+        if not isinstance(version, str) or not version:
+            version = self.config_entry.data.get("git_version")
+        if not isinstance(version, str) or not version:
             return None
-        return str(version).lstrip("v")
+        return version.lstrip("vV")
 
     @property
     def latest_version(self) -> str | None:
         """Return the latest firmware version from GitHub."""
         if not self._github_coordinator.data:
             return None
+        # A build made from a branch reports a bare commit SHA rather than a
+        # release tag, and would never compare equal to any release. Offering
+        # an update there is worse than useless: installing it flashes a
+        # release over locally built firmware and silently removes whatever
+        # that build added. Report no update available instead.
+        installed = self.installed_version
+        if installed and not _looks_like_release(installed):
+            _LOGGER.debug(
+                "Installed firmware %s is not a release build; not offering updates",
+                installed,
+            )
+            return installed
         # Compared verbatim against git_version; _normalize_version() strips
         # trailing "p"/"u" markers that only exist in stock meatPi tags.
-        return self._github_coordinator.data.get("tag_name", "").lstrip("v") or None
+        return _tag_version(self._github_coordinator.data) or None
 
     def _normalize_version(self, version: str | None) -> str | None:
         """Normalize version string by removing device-specific suffixes.
@@ -121,10 +164,18 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
             "4.13u" -> "4.13"  (USB)
             "4.46"  -> "4.46"  (already normalized)
         """
+        # The device-reported version flows in unvalidated from the webhook
+        # payload; tolerate a firmware that serializes it as a number and
+        # treat anything else as unknown.
+        if isinstance(version, (int, float)) and not isinstance(version, bool):
+            version = str(version)
+        if version is not None and not isinstance(version, str):
+            return None
         if not version:
             return version
-        # Remove common suffixes: 'p' (PRO), 'u' (USB)
-        return version.rstrip("pu")
+        # Remove common suffixes: 'p' (PRO), 'u' (USB) — either case, so a
+        # maintainer tagging v4.45P cannot leave an eternal update offered.
+        return version.rstrip("puPU")
 
     @property
     def release_url(self) -> str | None:
@@ -138,12 +189,12 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
         """Return the release notes summary."""
         if not self._github_coordinator.data:
             return None
-        body = self._github_coordinator.data.get("body", "")
+        body = str(self._github_coordinator.data.get("body", ""))
         # Truncate to first 500 chars
         return body[:500] + "..." if len(body) > 500 else body
 
     async def async_install(
-        self, version: str | None, _backup: bool, **_kwargs: Any,
+        self, version: str | None, backup: bool, **kwargs: Any,  # noqa: ARG002
     ) -> None:
         """Install firmware update."""
         if self._update_in_progress:
@@ -157,7 +208,11 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
             self._attr_in_progress = True
             self.async_write_ha_state()
 
-            # Resolve version (use latest if not specified)
+            # Resolve version (use latest if not specified). Users naturally
+            # type the tag forms ("v4.45", "4.45p"); normalize them the same
+            # way release tags are normalized so the lookup can match.
+            if isinstance(version, str):
+                version = version.strip().lstrip("vV")
             target_version = version or self.latest_version
             if not target_version:
                 raise HomeAssistantError(
@@ -168,35 +223,50 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
             _LOGGER.info("Starting firmware update to version %s", target_version)
 
             # Step 1: Download firmware from GitHub (50% of progress)
-            self._attr_in_progress = 50
+            self._attr_update_percentage = 50
             self.async_write_ha_state()
             firmware_data, firmware_filename = await self._download_firmware(target_version)
 
             # Step 2: Upload firmware to device (50% to 100%)
-            self._attr_in_progress = 75
+            self._attr_update_percentage = 75
             self.async_write_ha_state()
             await self._upload_firmware_to_device(firmware_data, firmware_filename)
 
             _LOGGER.info("Firmware update initiated successfully")
 
             # Update complete - device will reboot
-            self._attr_in_progress = 100
+            self._attr_update_percentage = 100
             self.async_write_ha_state()
 
             # Wait for device to start updating, then refresh
             await asyncio.sleep(FIRMWARE_UPDATE_REBOOT_DELAY)
             await self.coordinator.async_request_refresh()
 
-        except (
-            FirmwareDownloadError,
-            FirmwareUploadError,
-            FirmwareVersionNotFoundError,
-        ) as err:
+        except FirmwareVersionNotFoundError as err:
             _LOGGER.exception("Firmware update failed")
-            raise HomeAssistantError(str(err)) from err
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="version_not_found",
+                translation_placeholders={"version": str(target_version or "")},
+            ) from err
+        except FirmwareDownloadError as err:
+            _LOGGER.exception("Firmware update failed")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="firmware_download_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
+        except FirmwareUploadError as err:
+            _LOGGER.exception("Firmware update failed")
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="firmware_upload_failed",
+                translation_placeholders={"error": str(err)},
+            ) from err
         finally:
             self._update_in_progress = False
             self._attr_in_progress = False
+            self._attr_update_percentage = None
             self.async_write_ha_state()
 
     async def _fetch_github_release(self, version: str) -> dict[str, Any]:
@@ -225,20 +295,19 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
                 response.raise_for_status()
                 releases = await response.json()
 
-            # Preconditioning builds all ship as prereleases, and both hardware
-            # variants are assets on the same release, so match on the tag alone.
+            # Fork: preconditioning builds all ship as prereleases, and both
+            # hardware variants are assets on the same release, so match on
+            # the tag alone.
+            if not isinstance(releases, list):
+                releases = []
             for release in releases:
-                tag_name = release.get("tag_name", "").lstrip("v")
-                if tag_name != version:
+                if not isinstance(release, dict) or _tag_version(release) != version:
                     continue
-
-                _LOGGER.info(
-                    "Found GitHub release %s for version %s", tag_name, version,
-                )
-                return release
+                _LOGGER.info("Found GitHub release %s", _tag_version(release))
+                return cast("dict[str, Any]", release)
 
             raise FirmwareVersionNotFoundError(
-                f"Version {version} not found in GitHub releases",
+                f"Version {version} not found in GitHub releases for this device type",
             )
 
         except TimeoutError as err:
@@ -261,10 +330,7 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
 
         """
         # Fetch specific release from GitHub if version differs from latest
-        normalized_latest = self._normalize_version(
-            self._github_coordinator.data.get("tag_name", "").lstrip("v")
-            if self._github_coordinator.data else None,
-        )
+        normalized_latest = _tag_version(self._github_coordinator.data)
 
         # If requesting a different version than the cached latest, fetch it from GitHub
         if version != normalized_latest:
@@ -285,23 +351,23 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
                 f"No assets found in release {version}",
             )
 
-        # Determine device type from hardware version
-        status = self.coordinator.data.get("status", {})
-        hw_version = (
-            status.get("hw_version") or self.config_entry.data.get("hw_version", "")
-        ).lower()
-        # Preconditioning releases carry two assets:
+        # Fork: preconditioning releases carry two assets:
         # - wican-fw_obd_*.bin     WiCAN original (esp32c3)
         # - wican-fw_custom_*.bin  customised MITM board (esp32s3)
-        wants_custom = "custom" in hw_version
+        data = self.coordinator.data or {}
+        status = data.get("status", {})
+        hw_version = (
+            (status.get("hw_version") if isinstance(status, dict) else None)
+            or self.config_entry.data.get("hw_version")
+            or ""
+        )
+        wants_custom = "custom" in str(hw_version).lower()
         firmware_asset = None
         for asset in assets:
-            name = asset.get("name", "").lower()
+            name = str(asset.get("name", "")).lower()
             if not name.endswith(".bin"):
                 continue
-
-            has_custom = "custom" in name
-            if has_custom == wants_custom:
+            if ("custom" in name) == wants_custom:
                 firmware_asset = asset
                 break
 
@@ -356,58 +422,41 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
             return firmware_data, firmware_filename
 
     async def _upload_firmware_to_device(self, firmware_data: bytes, firmware_filename: str) -> None:
-        """Upload firmware to device OTA endpoint.
+        """Upload firmware to the device, trying each address it may be at.
 
-        Args:
-            firmware_data: Binary firmware data
-            firmware_filename: Original filename from GitHub release (e.g., wican-fw_obd_pro_v445p.bin)
-
+        Fork: the stored host is a literal IP captured at discovery, so it goes
+        stale whenever DHCP moves the device. Try the address the device most
+        recently contacted us from first, then the stored host, and finally the
+        mDNS name, which does not change with the lease.
         """
-        urls = self._ota_endpoint_candidates()
-        if not urls:
+        hosts = self._ota_host_candidates()
+        if not hosts:
             raise FirmwareUploadError(
                 translation_domain=DOMAIN,
                 translation_key="device_unreachable",
             )
 
-        # Get the session without timeout/connector limits that might interfere
-        session = async_get_clientsession(self.hass, verify_ssl=False)
-
-        last_error: Exception | None = None
-        for url in urls:
-            _LOGGER.debug(
-                "Uploading firmware %s (%d bytes) to %s",
-                firmware_filename,
-                len(firmware_data),
-                url,
-            )
+        last_error: FirmwareUploadError | None = None
+        for device_host in hosts:
             try:
-                await self._async_post_firmware(session, url, firmware_data, firmware_filename)
-            except (TimeoutError, aiohttp.ClientError) as err:
+                await self._upload_firmware_to_host(
+                    device_host, firmware_data, firmware_filename,
+                )
+            except FirmwareUploadError as err:
                 last_error = err
-                _LOGGER.warning("Firmware upload to %s failed: %s", url, err)
+                _LOGGER.warning("Firmware upload to %s failed: %s", device_host, err)
                 continue
-
-            _LOGGER.info("Firmware uploaded successfully to device at %s", url)
             return
 
-        if isinstance(last_error, TimeoutError):
+        if last_error is None:  # pragma: no cover - hosts is non-empty
             raise FirmwareUploadError(
-                "Timeout uploading firmware to device",
-            ) from last_error
+                translation_domain=DOMAIN,
+                translation_key="device_unreachable",
+            )
+        raise last_error
 
-        raise FirmwareUploadError(
-            f"Failed to upload firmware to device: {last_error}",
-        ) from last_error
-
-    def _ota_endpoint_candidates(self) -> list[str]:
-        """Return the ordered OTA URLs to try for this device.
-
-        The stored host is a literal IP captured at discovery, so it goes stale
-        whenever DHCP moves the device. Try the address the device most recently
-        contacted us from first, then the stored host, and finally the mDNS name,
-        which does not change with the lease.
-        """
+    def _ota_host_candidates(self) -> list[str]:
+        """Return the ordered device base URLs to try for an OTA upload."""
         runtime = self.config_entry.runtime_data
         data = self.config_entry.data
 
@@ -419,90 +468,139 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
             data.get("mdns"),
         )
 
-        urls: list[str] = []
+        hosts: list[str] = []
         for candidate in candidates:
             if not candidate:
                 continue
             base = str(candidate).strip()
             if not base.startswith(("http://", "https://")):
                 base = f"http://{base}"
-            url = f"{base.rstrip('/')}{OTA_ENDPOINT}"
-            if url not in urls:
-                urls.append(url)
-        return urls
+            base = base.rstrip("/")
+            if base not in hosts:
+                hosts.append(base)
+        return hosts
 
-    async def _async_post_firmware(
-        self,
-        session: aiohttp.ClientSession,
-        url: str,
-        firmware_data: bytes,
-        firmware_filename: str,
+    async def _upload_firmware_to_host(
+        self, device_host: str, firmware_data: bytes, firmware_filename: str,
     ) -> None:
-        """Upload the image to one OTA endpoint, raising if it does not take."""
-        # Attempt 1: regular multipart upload (may use chunked transfer encoding).
-        # Now that device firmware supports multipart+chunked, prefer this simpler path.
+        """Upload firmware to one device address (upstream's V6-then-legacy routes).
+
+        Args:
+            device_host: Base URL of the device (http://...)
+            firmware_data: Binary firmware data
+            firmware_filename: Original filename from GitHub release (e.g., wican-fw_obd_pro_v445p.bin)
+
+        """
+        # Get the session without timeout/connector limits that might interfere
+        session = async_get_clientsession(self.hass, verify_ssl=False)
+
+        # Contract v2 route first: raw octet-stream to /api/ota/upload.
+        v6_url = f"{device_host.rstrip('/')}{OTA_V6_ENDPOINT}"
+        _LOGGER.debug(
+            "Uploading firmware %s (%d bytes) to %s",
+            firmware_filename, len(firmware_data), v6_url,
+        )
         try:
             async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
-                form_data = aiohttp.FormData()
-                form_data.add_field(
-                    OTA_FORM_FIELD,
-                    firmware_data,
-                    filename=firmware_filename,
-                    content_type="application/octet-stream",
-                )
-
                 response = await session.post(
-                    url,
-                    data=form_data,
-                    headers={
-                        "Accept": "*/*",
-                        "Connection": "keep-alive",
-                    },
+                    v6_url,
+                    data=firmware_data,
+                    headers={"Content-Type": "application/octet-stream"},
                 )
                 response.raise_for_status()
-                await response.text()
-        except aiohttp.ClientConnectorError:
-            # Nothing answered at this address. The fixed Content-Length retry
-            # below only helps a device that is reachable but mishandles chunked
-            # bodies, so skip it and let the caller try the next candidate.
-            raise
+                await response.read()
+        except aiohttp.ClientConnectorError as err:
+            # Fork: nothing answered at this address. The legacy route would
+            # fail the same way; let the caller try the next address.
+            raise FirmwareUploadError(
+                f"Device not reachable at {device_host}: {err}",
+            ) from err
         except (TimeoutError, aiohttp.ClientError) as err:
-            # Attempt 2: fallback to fixed Content-Length multipart body.
-            # Useful for devices/firmwares that still struggle with chunked uploads.
-            _LOGGER.warning(
-                "Initial firmware upload attempt failed (%s). Retrying with fixed Content-Length multipart body.",
+            # Migration bridge: pre-v5 firmware only serves the legacy
+            # upload route — the very path users take to REACH v5/v6.
+            _LOGGER.info(
+                "V6 OTA route unavailable (%s); using the legacy upload "
+                "route (pre-v5 firmware migration bridge)",
                 err,
             )
+        else:
+            _LOGGER.info("Firmware uploaded successfully to device (V6 route)")
+            return
 
-            boundary = f"----wican-ha-{secrets.token_hex(16)}"
-            header = (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{OTA_FORM_FIELD}"; filename="{firmware_filename}"\r\n'
-                "Content-Type: application/octet-stream\r\n"
-                "\r\n"
-            ).encode()
-            footer = f"\r\n--{boundary}--\r\n".encode()
-            body = header + firmware_data + footer
+        url = f"{device_host.rstrip('/')}{OTA_LEGACY_ENDPOINT}"
+        _LOGGER.debug("Uploading firmware %s (%d bytes) to %s", firmware_filename, len(firmware_data), url)
 
-            _LOGGER.debug(
-                "Firmware multipart body size: %d bytes (boundary=%s)",
-                len(body),
-                boundary,
-            )
+        try:
+            # Attempt 1: regular multipart upload (may use chunked transfer encoding).
+            # Now that device firmware supports multipart+chunked, prefer this simpler path.
+            try:
+                async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
+                    form_data = aiohttp.FormData()
+                    form_data.add_field(
+                        OTA_FORM_FIELD,
+                        firmware_data,
+                        filename=firmware_filename,
+                        content_type="application/octet-stream",
+                    )
 
-            async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
-                response = await session.post(
-                    url,
-                    data=body,
-                    headers={
-                        "Accept": "*/*",
-                        "Connection": "keep-alive",
-                        "Content-Type": f"multipart/form-data; boundary={boundary}",
-                        "Content-Length": str(len(body)),
-                    },
+                    response = await session.post(
+                        url,
+                        data=form_data,
+                        headers={
+                            "Accept": "*/*",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    response.raise_for_status()
+                    await response.text()
+            except (TimeoutError, aiohttp.ClientError) as err:
+                # Attempt 2: fallback to fixed Content-Length multipart body.
+                # Useful for devices/firmwares that still struggle with chunked uploads.
+                _LOGGER.warning(
+                    "Initial firmware upload attempt failed (%s). Retrying with fixed Content-Length multipart body.",
+                    err,
                 )
-                response.raise_for_status()
-                await response.text()
+
+                boundary = f"----wican-ha-{secrets.token_hex(16)}"
+                header = (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{OTA_FORM_FIELD}"; filename="{firmware_filename}"\r\n'
+                    "Content-Type: application/octet-stream\r\n"
+                    "\r\n"
+                ).encode()
+                footer = f"\r\n--{boundary}--\r\n".encode()
+                body = header + firmware_data + footer
+
+                _LOGGER.debug(
+                    "Firmware multipart body size: %d bytes (boundary=%s)",
+                    len(body),
+                    boundary,
+                )
+
+                async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
+                    response = await session.post(
+                        url,
+                        data=body,
+                        headers={
+                            "Accept": "*/*",
+                            "Connection": "keep-alive",
+                            "Content-Type": f"multipart/form-data; boundary={boundary}",
+                            "Content-Length": str(len(body)),
+                        },
+                    )
+                    response.raise_for_status()
+                    await response.text()
+
+            _LOGGER.info("Firmware uploaded successfully to device")
+
+        except TimeoutError as err:
+            raise FirmwareUploadError(
+                "Timeout uploading firmware to device",
+            ) from err
+        except aiohttp.ClientError as err:
+            raise FirmwareUploadError(
+                f"Failed to upload firmware to device: {err}",
+            ) from err
 
 
 

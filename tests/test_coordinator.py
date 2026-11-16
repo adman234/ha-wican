@@ -12,7 +12,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.util import dt as dt_util
 
-from custom_components.wican.coordinator import WiCANDataUpdateCoordinator
+from custom_components.wican.coordinator import MeatPiDataUpdateCoordinator
 
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -25,12 +25,13 @@ async def test_coordinator_initialization(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test coordinator initializes correctly."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
 
     assert coordinator.config_entry == mock_config_entry
     # Coordinator name is the domain (lowercase)
     assert coordinator.name == "wican"
-    assert coordinator.update_interval == timedelta(minutes=5)
+    # Fork: polls /check_status every 60 seconds.
+    assert coordinator.update_interval == timedelta(seconds=60)
     # Data is None until first update
     assert coordinator.data is None
 
@@ -40,7 +41,7 @@ async def test_coordinator_first_refresh(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test coordinator first refresh succeeds."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
 
     await coordinator.async_config_entry_first_refresh()
 
@@ -55,7 +56,7 @@ async def test_coordinator_handle_webhook_data(
     mock_webhook_data: dict,
 ) -> None:
     """Test coordinator handles webhook data."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
 
     await coordinator.async_config_entry_first_refresh()
 
@@ -72,7 +73,7 @@ async def test_coordinator_device_identity_validation_success(
     mock_webhook_data: dict,
 ) -> None:
     """Test device identity validation passes for correct device."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
     await coordinator.async_config_entry_first_refresh()
 
     # Device ID matches config entry
@@ -87,7 +88,7 @@ async def test_coordinator_device_identity_validation_fails(
     mock_webhook_data: dict,
 ) -> None:
     """Test device identity validation rejects wrong device."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
     await coordinator.async_config_entry_first_refresh()
 
     # Change device_id to simulate wrong device
@@ -104,7 +105,7 @@ async def test_coordinator_device_identity_validation_no_device_id(
     mock_webhook_data: dict,
 ) -> None:
     """Test device identity validation skipped when no device_id."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
     await coordinator.async_config_entry_first_refresh()
 
     # Remove device_id from webhook data
@@ -122,7 +123,7 @@ async def test_coordinator_normalize_sensor_value_voltage(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test sensor value normalization for voltage."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
 
     # Standard format (no space before unit)
     assert coordinator.normalize_sensor_value("batt_voltage", "12.5V") == 12.5
@@ -151,7 +152,7 @@ async def test_coordinator_normalize_sensor_value_numeric_strings(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test sensor value normalization for numeric strings."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
 
     # Integer strings
     assert coordinator.normalize_sensor_value("some_key", "42") == 42
@@ -175,7 +176,7 @@ async def test_coordinator_normalize_sensor_value_none(
     mock_config_entry: MockConfigEntry,
 ) -> None:
     """Test sensor value normalization handles None."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
 
     assert coordinator.normalize_sensor_value("any_key", None) is None
 
@@ -186,7 +187,7 @@ async def test_coordinator_update_listeners_called(
     mock_webhook_data: dict,
 ) -> None:
     """Test coordinator notifies listeners on data update."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
     await coordinator.async_config_entry_first_refresh()
 
     listener_called = False
@@ -215,7 +216,7 @@ async def test_coordinator_fallback_polling(
     mock_webhook_data: dict,
 ) -> None:
     """Test coordinator handles fallback polling (keeps last data)."""
-    coordinator = WiCANDataUpdateCoordinator(hass, mock_config_entry)
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
     await coordinator.async_config_entry_first_refresh()
 
     # Set initial data via webhook
@@ -229,6 +230,51 @@ async def test_coordinator_fallback_polling(
 
     # Data should remain the same (push-based, no polling fetch)
     assert coordinator.data == initial_data
+
+
+async def test_coordinator_becomes_unavailable_when_stale(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_webhook_data: dict,
+) -> None:
+    """Device goes unavailable when no push arrives within the staleness window."""
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
+    await coordinator.async_config_entry_first_refresh()
+
+    # A fresh push keeps the device available.
+    coordinator.handle_webhook_data(mock_webhook_data)
+    assert await coordinator._async_update_data() == coordinator.data
+
+    # Simulate a long silence: move last push well past the staleness threshold.
+    coordinator._last_push = dt_util.utcnow() - timedelta(hours=3)
+
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+
+async def test_coordinator_recovers_after_new_push(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_webhook_data: dict,
+) -> None:
+    """A new push after staleness recovers availability."""
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
+    await coordinator.async_config_entry_first_refresh()
+
+    coordinator.handle_webhook_data(mock_webhook_data)
+    coordinator._last_push = dt_util.utcnow() - timedelta(hours=3)
+
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+
+    with pytest.raises(UpdateFailed):
+        await coordinator._async_update_data()
+
+    # New push refreshes the timestamp and clears the stale state.
+    coordinator.handle_webhook_data(mock_webhook_data)
+    assert coordinator.last_update_success is True
+    assert await coordinator._async_update_data() == coordinator.data
 
 
 async def test_coordinator_first_device_id_acceptance(
@@ -375,12 +421,46 @@ async def test_coordinator_numeric_string_conversion_edge_cases(
 
 
 
-def _coordinator_for(hass: HomeAssistant, data: dict) -> WiCANDataUpdateCoordinator:
+async def test_rotating_payload_keys_are_capped(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_webhook_data: dict,
+) -> None:
+    """A firmware emitting ever-new top-level keys cannot grow memory.
+
+    Regression (L2): coordinator._data merged every push key forever.
+    Known keys keep refreshing; new ones stop at the cap.
+    """
+    from custom_components.wican.const import MAX_COORDINATOR_KEYS
+
+    coordinator = MeatPiDataUpdateCoordinator(hass, mock_config_entry)
+    await coordinator.async_config_entry_first_refresh()
+    coordinator.handle_webhook_data(mock_webhook_data)
+
+    for i in range(MAX_COORDINATOR_KEYS * 2):
+        coordinator.handle_webhook_data(
+            {"status": {"device_id": "test_device_123"}, f"junk_{i}": i},
+        )
+
+    assert len(coordinator.data) <= MAX_COORDINATOR_KEYS
+    # Known keys still refresh past the cap.
+    coordinator.handle_webhook_data(
+        {"status": {"device_id": "test_device_123", "uptime": "new"}},
+    )
+    assert coordinator.data["status"]["uptime"] == "new"
+
+
+# Fork: /check_status polling.
+def _coordinator_for(hass: HomeAssistant, data: dict) -> MeatPiDataUpdateCoordinator:
     """Build a coordinator against a MockConfigEntry with the given data."""
+    from custom_components.wican.const import DOMAIN
+
     entry = MockConfigEntry(domain=DOMAIN, data=data)
     entry.add_to_hass(hass)
-    entry.runtime_data = SimpleNamespace(cached_resolved_ip=None, device_host=None)
-    return WiCANDataUpdateCoordinator(hass, entry)
+    entry.runtime_data = SimpleNamespace(
+        cached_resolved_ip=None, device_host=None, device_ip=None,
+    )
+    return MeatPiDataUpdateCoordinator(hass, entry)
 
 
 async def test_status_urls_order_and_dedup(hass: HomeAssistant) -> None:
@@ -425,7 +505,7 @@ async def test_status_poll_strips_credentials(hass: HomeAssistant) -> None:
     }
 
     with patch.object(
-        WiCANDataUpdateCoordinator, "_async_fetch_status", return_value=payload,
+        MeatPiDataUpdateCoordinator, "_async_fetch_status", return_value=payload,
     ):
         data = await coordinator._async_update_data()
 
@@ -445,7 +525,7 @@ async def test_status_poll_failure_keeps_last_values(hass: HomeAssistant) -> Non
     coordinator._data["status"] = {"batt_voltage": "12.1V"}
 
     with patch.object(
-        WiCANDataUpdateCoordinator, "_async_fetch_status", return_value=None,
+        MeatPiDataUpdateCoordinator, "_async_fetch_status", return_value=None,
     ):
         data = await coordinator._async_update_data()
 
@@ -458,7 +538,7 @@ async def test_status_poll_preserves_webhook_data(hass: HomeAssistant) -> None:
     coordinator._data["autopid_data"] = {"SOC": 72}
 
     with patch.object(
-        WiCANDataUpdateCoordinator,
+        MeatPiDataUpdateCoordinator,
         "_async_fetch_status",
         return_value={"batt_voltage": "13.9V"},
     ):

@@ -1,4 +1,4 @@
-"""Base entity for WiCAN integration."""
+"""Base entity for the MeatPi integration."""
 
 from __future__ import annotations
 
@@ -10,23 +10,29 @@ from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, Device
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
-from .coordinator import WiCANDataUpdateCoordinator
+from .const import DOMAIN, MANUFACTURER
+from .coordinator import MeatPiDataUpdateCoordinator
 
 if TYPE_CHECKING:
     from homeassistant.helpers.entity import EntityDescription
 
-    from . import WiCANConfigEntry
+    from . import MeatPiConfigEntry
 
 
-class WiCANEntity(CoordinatorEntity[WiCANDataUpdateCoordinator]):
+class MeatPiEntity(CoordinatorEntity[MeatPiDataUpdateCoordinator]):
     """Base entity using DataUpdateCoordinator."""
 
     _attr_has_entity_name = True
 
+    # Entities that carry a device reading set this. With the
+    # keep-last-values option on they stay available on their last value
+    # while the device is away. Entities that act on the device or describe
+    # its live links leave it off and always follow the device.
+    _keeps_last_value = False
+
     def __init__(
         self,
-        config_entry: WiCANConfigEntry,
+        config_entry: MeatPiConfigEntry,
         entity_description: EntityDescription,
     ) -> None:
         """Initialize the entity."""
@@ -35,17 +41,22 @@ class WiCANEntity(CoordinatorEntity[WiCANDataUpdateCoordinator]):
         self._attr_unique_id = f"{config_entry.entry_id}_{entity_description.key}"
         self.entity_description = entity_description
         self.webhook_id = config_entry.runtime_data.webhook_id
-        # Only fall back to the raw key when the description offers nothing
-        # better. Setting _attr_name unconditionally overrode translation_key,
-        # so every entity displayed its snake_case key.
-        if not getattr(entity_description, "translation_key", None) and not getattr(
-            entity_description, "name", None
-        ):
+        # An explicit description name (dynamic PID sensors, catalog-defined
+        # sensors) wins. Static descriptions carry a translation_key and
+        # MUST NOT get _attr_name set — Entity resolves _attr_name before
+        # consulting platform translations, so setting it here would show
+        # users raw keys like "batt_voltage" instead of "Battery Voltage".
+        description_name = entity_description.name
+        if isinstance(description_name, str):
+            self._attr_name = description_name
+        elif not getattr(entity_description, "translation_key", None):
+            # Neither an explicit name nor a translation: fall back to the
+            # key rather than leaving the entity unnamed.
             self._attr_name = entity_description.key
         self._attr_device_info = DeviceInfo(
             connections={(DOMAIN, config_entry.entry_id)},
-            manufacturer="MeatPi",
-            model="WiCAN",
+            manufacturer=MANUFACTURER,
+            model=config_entry.runtime_data.device_profile.model,
             name=config_entry.title,
         )
 
@@ -78,6 +89,13 @@ class WiCANEntity(CoordinatorEntity[WiCANDataUpdateCoordinator]):
         self.async_write_ha_state()
 
     @property
+    def available(self) -> bool:
+        """Follow the device, unless this entity keeps its last value."""
+        return super().available or (
+            self._keeps_last_value and self.coordinator.keep_last_values
+        )
+
+    @property
     def device_info(self) -> DeviceInfo:
         """Return device info."""
         info = self.config_entry.data
@@ -88,23 +106,25 @@ class WiCANEntity(CoordinatorEntity[WiCANDataUpdateCoordinator]):
         # Use device_id or MAC as stable identifier (survives hostname changes)
         device_id = info.get("device_id") or self.config_entry.entry_id
 
-        # Build device info with MAC connection if available
-        device_info_dict = {
-            "identifiers": {(DOMAIN, device_id)},
-            "manufacturer": "MeatPi",
-            "model": info.get("hw_version", "Unknown"),
-            "name": self.config_entry.title,
-            "sw_version": info.get("fw_version", "Unknown"),
-            "configuration_url": config_url,
-        }
+        # The device-reported hardware version is the most precise model
+        # string; fall back to the profile's display model until it arrives.
+        profile = self.config_entry.runtime_data.device_profile
+        device_info = DeviceInfo(
+            identifiers={(DOMAIN, device_id)},
+            manufacturer=profile.manufacturer,
+            model=info.get("hw_version") or profile.model,
+            name=self.config_entry.title,
+            sw_version=info.get("fw_version", "Unknown"),
+            configuration_url=config_url,
+        )
 
         # Add MAC address connection if available (from firmware)
         mac_address = info.get("mac")
         if mac_address:
-            device_info_dict["connections"] = {(CONNECTION_NETWORK_MAC, mac_address)}
+            device_info["connections"] = {(CONNECTION_NETWORK_MAC, mac_address)}
 
         # Add serial number if device_id available
         if info.get("device_id"):
-            device_info_dict["serial_number"] = info.get("device_id")
+            device_info["serial_number"] = info.get("device_id")
 
-        return DeviceInfo(**device_info_dict)
+        return device_info

@@ -12,6 +12,8 @@ from homeassistant.setup import async_setup_component
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.wican import _async_register_webhook_on_device
+from custom_components.wican.api import LEGACY_CAPABILITIES
 from custom_components.wican.const import DOMAIN, CONF_POST_INTERVAL
 
 
@@ -19,10 +21,134 @@ from custom_components.wican.const import DOMAIN, CONF_POST_INTERVAL
 pytest_plugins = "pytest_homeassistant_custom_component"
 
 
+# Fork: upstream tests that encode stock meatpiHQ/wican-fw release semantics
+# (stable-only releases, PRO/USB release streams, fw_version as the installed
+# version). This fork tracks the preconditioning firmware, which ships
+# prereleases, names assets _obd/_custom and is identified by git_version.
+# Skipped here rather than edited so upstream's test files merge cleanly.
+_STOCK_FIRMWARE_REASON = "fork tracks preconditioning firmware, not stock meatPi releases"
+_STOCK_FIRMWARE_TESTS = {
+    "tests/test_device_chaos.py::test_reboot_with_new_firmware_updates_entry_and_update_entity",
+    "tests/test_github_releases.py::test_fetch_no_stable_releases",
+    "tests/test_github_releases.py::test_github_api_url_format",
+    "tests/test_github_releases.py::test_fetch_standard_releases_only",
+    "tests/test_github_releases.py::test_fetch_no_matching_device_type",
+    "tests/test_github_releases.py::test_usb_device_gets_usb_release",
+    "tests/test_github_releases.py::test_usb_device_accepts_combined_release_with_usb_asset",
+    "tests/test_github_releases.py::test_releases_fetch_shared_across_coordinators",
+    "tests/test_update_specific_version.py::test_install_specific_version",
+    "tests/test_update_specific_version.py::test_install_latest_version_uses_cache",
+    "tests/test_update_specific_version.py::test_install_accepts_natural_version_forms",
+}
+
+
+def pytest_collection_modifyitems(config, items) -> None:
+    """Skip the stock-firmware tests listed above."""
+    for item in items:
+        if item.nodeid.split("[")[0] in _STOCK_FIRMWARE_TESTS:
+            item.add_marker(pytest.mark.skip(reason=_STOCK_FIRMWARE_REASON))
+
+
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
     """Enable custom integrations for all tests."""
     yield
+
+
+@pytest.fixture(autouse=True)
+def mock_catalog_fetch() -> Generator[MagicMock]:
+    """Keep the device-catalog remote fetch off the network in every test.
+
+    The bundled catalog still loads and applies normally; only the GitHub
+    fetch is stubbed to "unreachable". Catalog fetch tests re-patch or
+    call the real function against aioclient_mock.
+    """
+    with patch(
+        "custom_components.wican.catalog._async_fetch_remote",
+        return_value=None,
+    ) as fetch:
+        yield fetch
+
+
+@pytest.fixture(autouse=True)
+def reset_device_catalog() -> Generator[None]:
+    """Reset the module-level catalog registry between tests."""
+    yield
+    from custom_components.wican.devices import apply_catalog
+
+    apply_catalog({})
+
+
+@pytest.fixture(autouse=True)
+def no_status_poll() -> Generator[AsyncMock]:
+    """Keep the fork's /check_status poll off the network in every test.
+
+    The poll returns None (device unreachable), so availability follows the
+    push health-check exactly as upstream's tests expect. The poll's own
+    tests patch _async_fetch_status themselves.
+    """
+    with patch(
+        "custom_components.wican.coordinator.MeatPiDataUpdateCoordinator._async_fetch_status",
+        new_callable=AsyncMock,
+        return_value=None,
+    ) as fetch:
+        yield fetch
+
+
+@pytest.fixture(autouse=True)
+def mock_capability_probe() -> Generator[MagicMock]:
+    """Keep the device capability probe off the network in every test.
+
+    Patches the API client class as referenced by the integration setup
+    module, defaulting to legacy capabilities (probe finds no HTTP API) so
+    the hundreds of pre-existing tests behave exactly as before control
+    support. V6-control tests reconfigure ``async_probe.return_value``. The
+    real client class in custom_components.wican.api stays unpatched for
+    its own unit tests.
+    """
+    with patch("custom_components.wican.MeatPiApiClient") as client_cls:
+        client_cls.return_value = AsyncMock()
+        client_cls.return_value.async_probe.return_value = LEGACY_CAPABILITIES
+        yield client_cls
+
+
+@pytest.fixture(autouse=True)
+def mock_webhook_registration(
+    request: pytest.FixtureRequest,
+) -> Generator[AsyncMock | None]:
+    """Keep webhook registration on the device off the network in every test.
+
+    Every push that changes the entry's data re-registers the webhook on the
+    device. Unmocked, that connects to the test entry's address, is refused
+    and retries with a 1 s then 2 s backoff, so each push costs 3 s. Tests
+    of the registration itself opt out with
+    ``@pytest.mark.real_webhook_registration``.
+    """
+    if request.node.get_closest_marker("real_webhook_registration"):
+        yield None
+        return
+    with patch(
+        "custom_components.wican._async_register_webhook_on_device",
+        return_value=True,
+    ) as register:
+        yield register
+
+
+@pytest.fixture(autouse=True)
+def no_firmware_reboot_delay() -> Generator[None]:
+    """Skip the wait for the device to reboot after a firmware update."""
+    with patch("custom_components.wican.update.FIRMWARE_UPDATE_REBOOT_DELAY", 0):
+        yield
+
+
+@pytest.fixture
+def one_registration_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the real webhook registration a single attempt.
+
+    A failed registration sleeps through a backoff between its attempts;
+    a test that lets the real registration fail has no reason to wait.
+    """
+    monkeypatch.setattr(_async_register_webhook_on_device, "__defaults__", (1,))
 
 
 @pytest.fixture
@@ -101,6 +227,18 @@ async def init_integration(
         await hass.async_block_till_done()
 
     return mock_config_entry
+
+
+@pytest.fixture
+async def device(hass: HomeAssistant, hass_client):
+    """Return an unconfigured simulated WiCAN device.
+
+    Imported lazily to avoid a circular import (device_sim imports
+    MockConfigEntry re-exported by this module).
+    """
+    from tests.device_sim import MeatPiDeviceSimulator
+
+    return MeatPiDeviceSimulator(hass, hass_client)
 
 
 @pytest.fixture

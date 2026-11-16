@@ -293,7 +293,7 @@ async def test_device_tracker_gps_restoration_value_errors(
 ) -> None:
     """Test device tracker GPS restoration handles ValueError/TypeError."""
     from unittest.mock import Mock
-    from custom_components.wican.device_tracker import WiCANDeviceTrackerEntity
+    from custom_components.wican.device_tracker import MeatPiDeviceTrackerEntity
     
     mock_config_entry.add_to_hass(hass)
     await hass.config_entries.async_setup(mock_config_entry.entry_id)
@@ -387,3 +387,84 @@ async def test_device_tracker_gps_parse_error_logging(
     entity_id = "device_tracker.wican_device_location"
     state = hass.states.get(entity_id)
     assert state.state == STATE_UNAVAILABLE
+
+
+async def test_tracker_device_info_matches_shared_entity_info(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """The tracker registers the same manufacturer/model as other entities.
+
+    Regression (L6): the tracker hardcoded manufacturer="MeatPi" and
+    model=hw_version-or-"Unknown" while every other entity derives both
+    from the device profile — the registry entry flip-flopped depending
+    on which entity registered last.
+    """
+    entry = init_integration
+    profile = entry.runtime_data.device_profile
+
+    from custom_components.wican.device_tracker import MeatPiDeviceTrackerEntity
+
+    tracker_info = MeatPiDeviceTrackerEntity(entry).device_info
+
+    assert tracker_info["manufacturer"] == profile.manufacturer
+    assert tracker_info["model"] == (
+        entry.data.get("hw_version") or profile.model
+    )
+    assert tracker_info["identifiers"] == {
+        ("wican", entry.data.get("device_id") or entry.entry_id),
+    }
+
+
+async def test_device_tracker_restore_rejects_out_of_range_coordinates(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A corrupt restored location (lat=999) is not resurrected.
+
+    Regression (L5): restore only suppressed parse errors; live fixes
+    validate range but restored values skipped that gate.
+    """
+    from unittest.mock import Mock, patch
+
+    from custom_components.wican.device_tracker import MeatPiDeviceTrackerEntity
+
+    mock_config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    entity = MeatPiDeviceTrackerEntity(mock_config_entry)
+    entity.hass = hass
+    mock_state = Mock()
+    mock_state.attributes = {"latitude": 999.0, "longitude": 20.0}
+
+    with patch.object(entity, "async_get_last_state", return_value=mock_state):
+        await entity.async_added_to_hass()
+
+    assert entity.latitude is None
+    assert entity.longitude is None
+
+
+async def test_device_tracker_restore_accepts_valid_coordinates(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A sane restored location comes back."""
+    from unittest.mock import Mock, patch
+
+    from custom_components.wican.device_tracker import MeatPiDeviceTrackerEntity
+
+    mock_config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    entity = MeatPiDeviceTrackerEntity(mock_config_entry)
+    entity.hass = hass
+    mock_state = Mock()
+    mock_state.attributes = {"latitude": -37.81, "longitude": 144.96}
+
+    with patch.object(entity, "async_get_last_state", return_value=mock_state):
+        await entity.async_added_to_hass()
+
+    assert entity.latitude == -37.81
+    assert entity.longitude == 144.96

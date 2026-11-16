@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -9,36 +10,26 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.const import EntityCategory
 
 
-@dataclass
-class WiCANBinarySensorEntityDescription(BinarySensorEntityDescription):
+@dataclass(frozen=True, kw_only=True)
+class MeatPiBinarySensorEntityDescription(BinarySensorEntityDescription):
+    extra_attributes: list[str] | None = field(default_factory=list)
+    requires_obd: bool = False
+    """Only create this entity on device types that poll a vehicle
+    (profile.supports_obd_pids); a GPS/LTE product has no ECU."""
+
+@dataclass(frozen=True, kw_only=True)
+class MeatPiSensorEntityDescription(SensorEntityDescription):
     extra_attributes: list[str] | None = field(default_factory=list)
 
-@dataclass
-class WiCANSensorEntityDescription(SensorEntityDescription):
-    extra_attributes: list[str] | None = field(default_factory=list)
-
-SENSOR_DESCRIPTIONS: tuple[WiCANSensorEntityDescription, ...] = (
-    WiCANSensorEntityDescription(
-        key="wifi_mode",
-        translation_key="wifi_mode",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:wifi",
-        extra_attributes=[
-            "ap_ch",
-            "ap_auto_disable",
-            "sta_status",
-            "mdns",
-        ],
-    ),
-    WiCANSensorEntityDescription(
-        # Not EntityCategory.DIAGNOSTIC: this is the car's 12V battery, a primary
-        # reading alongside HV state of charge and temperature, not device health.
+SENSOR_DESCRIPTIONS: tuple[MeatPiSensorEntityDescription, ...] = (
+    MeatPiSensorEntityDescription(
+        # The car's 12V battery: a primary reading alongside HV state of
+        # charge and temperature, not device health, so not diagnostic.
         key="batt_voltage",
         translation_key="batt_voltage",
-        icon="mdi:car-battery",
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement="V",
@@ -51,10 +42,12 @@ SENSOR_DESCRIPTIONS: tuple[WiCANSensorEntityDescription, ...] = (
             "batt_alert_time",
         ],
     ),
-    WiCANSensorEntityDescription(
+    # Preconditioning firmware (Kia/Hyundai E-GMP) status keys, read from the
+    # car's CAN traffic rather than OBD PIDs. Stock firmware never sends them,
+    # so these entities stay unknown on a stock device.
+    MeatPiSensorEntityDescription(
         key="battery_soc_pct",
         translation_key="battery_soc_pct",
-        icon="mdi:battery-charging-high",
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement="%",
@@ -64,10 +57,9 @@ SENSOR_DESCRIPTIONS: tuple[WiCANSensorEntityDescription, ...] = (
             "battery_soc_age_ms",
         ],
     ),
-    WiCANSensorEntityDescription(
+    MeatPiSensorEntityDescription(
         key="battery_temp_min_c",
         translation_key="battery_temp_min_c",
-        icon="mdi:thermometer-low",
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement="°C",
@@ -77,10 +69,9 @@ SENSOR_DESCRIPTIONS: tuple[WiCANSensorEntityDescription, ...] = (
             "battery_temp_age_ms",
         ],
     ),
-    WiCANSensorEntityDescription(
+    MeatPiSensorEntityDescription(
         key="battery_temp_max_c",
         translation_key="battery_temp_max_c",
-        icon="mdi:thermometer-high",
         device_class=SensorDeviceClass.TEMPERATURE,
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement="°C",
@@ -90,76 +81,84 @@ SENSOR_DESCRIPTIONS: tuple[WiCANSensorEntityDescription, ...] = (
             "battery_temp_age_ms",
         ],
     ),
-    WiCANSensorEntityDescription(
+    MeatPiSensorEntityDescription(
         # Which E-GMP car the firmware identified from CAN traffic this session.
         key="egmp_car_model_detected",
         translation_key="egmp_car_model_detected",
         entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:car-info",
         device_class=SensorDeviceClass.ENUM,
         options=["ev6", "ioniq5", "ioniq6"],
     ),
-    WiCANSensorEntityDescription(
+    MeatPiSensorEntityDescription(
+        key="wifi_mode",
+        translation_key="wifi_mode",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        extra_attributes=[
+            "ap_ch",
+            "ap_auto_disable",
+            "sta_status",
+            "mdns",
+        ],
+    ),
+    MeatPiSensorEntityDescription(
         key="vpn_status",
         translation_key="vpn_status",
         entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:shield-key",
         extra_attributes=[
             "vpn_ip",
         ],
     ),
-    WiCANSensorEntityDescription(
+    MeatPiSensorEntityDescription(
         key="uptime",
         translation_key="uptime",
         entity_category=EntityCategory.DIAGNOSTIC,
-        icon="mdi:clock-outline",
     ),
 )
 
-BINARY_SENSOR_DESCRIPTIONS: tuple[WiCANBinarySensorEntityDescription, ...] = (
-    WiCANBinarySensorEntityDescription(
+BINARY_SENSOR_DESCRIPTIONS: tuple[MeatPiBinarySensorEntityDescription, ...] = (
+    MeatPiBinarySensorEntityDescription(
         # "Ready" / "Not Ready", from the car's power state frame on CAN.
         key="can_ready_state",
         translation_key="can_ready_state",
-        icon="mdi:car-electric",
         device_class=BinarySensorDeviceClass.RUNNING,
+        requires_obd=True,
     ),
-    WiCANBinarySensorEntityDescription(
+    MeatPiBinarySensorEntityDescription(
         key="precondition_requested",
         translation_key="precondition_requested",
-        icon="mdi:thermometer-auto",
+        requires_obd=True,
     ),
-    WiCANBinarySensorEntityDescription(
+    MeatPiBinarySensorEntityDescription(
         key="precondition_active",
         translation_key="precondition_active",
-        icon="mdi:heat-wave",
         device_class=BinarySensorDeviceClass.RUNNING,
+        requires_obd=True,
         extra_attributes=["precondition_starting"],
     ),
-    WiCANBinarySensorEntityDescription(
+    MeatPiBinarySensorEntityDescription(
+        key="ecu_status",
+        translation_key="ecu_status",
+        requires_obd=True,
+        extra_attributes=[
+            "obd_chip_status",
+        ],
+    ),
+    MeatPiBinarySensorEntityDescription(
         key="ble_status",
         translation_key="ble_status",
-        icon="mdi:bluetooth",
         entity_category=EntityCategory.DIAGNOSTIC,
         extra_attributes=[
             "ble_power",
         ],
     ),
-    WiCANBinarySensorEntityDescription(
-        key="ecu_status",
-        translation_key="ecu_status",
-        icon="mdi:car-connected",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        extra_attributes=[
-            "obd_chip_status",
-        ],
-    ),
 )
 
-def get_sensor_attributes(entity_description, data: dict) -> dict:
-    status = data.get("status", {})
+def get_sensor_attributes(entity_description: Any, data: dict[str, Any]) -> dict[str, Any]:
+    status = data.get("status", {}) if isinstance(data, dict) else {}
+    if not isinstance(status, dict):
+        return {}
     attrs = {}
-    for attr_key in getattr(entity_description, "extra_attributes", []):
+    for attr_key in getattr(entity_description, "extra_attributes", None) or []:
         if status.get(attr_key) is not None:
             attrs[attr_key] = status[attr_key]
     return attrs

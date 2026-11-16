@@ -1,4 +1,4 @@
-"""Config flow for the WiCAN integration."""
+"""Config flow for the MeatPi integration."""
 
 from __future__ import annotations
 
@@ -10,33 +10,66 @@ from homeassistant import config_entries
 from homeassistant.components import onboarding
 from homeassistant.const import CONF_HOST, CONF_WEBHOOK_ID
 from homeassistant.core import callback
+from homeassistant.helpers.network import NoURLAvailableError
 import voluptuous as vol
 from yarl import URL
 
 from .const import (
+    CONF_DEVICE_TYPE,
+    CONF_HISTORY_PREFER_LIVE,
+    CONF_HISTORY_SYNC,
+    CONF_KEEP_LAST_VALUES,
     CONF_POST_INTERVAL,
+    DEFAULT_HISTORY_PREFER_LIVE,
+    DEFAULT_HISTORY_SYNC,
+    DEFAULT_KEEP_LAST_VALUES,
     DEFAULT_POST_INTERVAL,
     DOMAIN,
     MAX_POST_INTERVAL,
     MIN_POST_INTERVAL,
 )
+from .devices import DEVICE_TYPE_GENERIC, is_known_device_type
 from .helpers import resolve_webhook_url
+from .removed_webhooks import async_get_removed_webhooks
 
 if TYPE_CHECKING:
     from ipaddress import IPv4Address, IPv6Address
 
-    from homeassistant.data_entry_flow import FlowResult
+    from homeassistant.config_entries import ConfigFlowResult
     from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
     from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 _LOGGER = logging.getLogger(__name__)
 
 
+def _address_tokens(*values: Any) -> set[str]:
+    """Reduce address strings (URLs, hostnames, IPs) to comparable hosts.
+
+    "http://wican_1.local:80", "wican_1.local." and "WICAN_1.LOCAL" all
+    reduce to "wican_1.local", so the same physical device is recognized
+    across the manual flow (URL-keyed) and zeroconf (MAC-keyed).
+    """
+    tokens: set[str] = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        candidate = value.strip().lower().rstrip(".")
+        if not candidate:
+            continue
+        try:
+            url = URL(candidate if "://" in candidate else f"http://{candidate}")
+            host = url.host
+        except ValueError:
+            host = None
+        tokens.add(host.rstrip(".") if host else candidate)
+    return tokens
+
+
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for WiCAN discovery via Zeroconf."""
+    """Handle a config flow for MeatPi device discovery via Zeroconf."""
 
     VERSION = 1
-    MINOR_VERSION = 1
+    MINOR_VERSION = 2
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -44,19 +77,110 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.discovered_host: str | None = None
         self.discovered_name: str | None = None
         self.discovered_unique_id: str | None = None
+        self.discovered_device_type: str | None = None
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    def _entry_matching_address(
+        self, tokens: set[str],
+    ) -> config_entries.ConfigEntry | None:
+        """Find an existing entry that reaches one of these addresses.
+
+        Manual entries are keyed by connection URL while zeroconf entries
+        are keyed by MAC, so unique_id comparison alone cannot see that
+        both describe the same physical device (M4).
+        """
+        if not tokens:
+            return None
+        for entry in self._async_current_entries(include_ignore=False):
+            known = _address_tokens(
+                entry.data.get("mdns"),
+                entry.data.get("host"),
+                entry.data.get("ip"),
+                entry.unique_id,
+            )
+            if tokens & known:
+                return entry
+        return None
+
+    def _adopt_matching_entry(
+        self,
+        tokens: set[str],
+        unique_id: str,
+        connection_updates: dict[str, str],
+    ) -> bool:
+        """Upgrade an address-matching entry to this discovery's unique_id.
+
+        Returns True when an existing entry adopted the discovery (the
+        flow should abort as already configured).
+        """
+        matching = self._entry_matching_address(tokens)
+        if matching is None:
+            return False
+        self.hass.config_entries.async_update_entry(
+            matching,
+            unique_id=unique_id,
+            data={**matching.data, **connection_updates},
+        )
+        self.hass.config_entries.async_schedule_reload(matching.entry_id)
+        return True
+
+    def _refresh_configured_entry(self, connection_updates: dict[str, str]) -> None:
+        """Refresh an already configured entry's address from a discovery.
+
+        ``_abort_if_unique_id_configured(updates=...)`` would also do this,
+        but its built-in reload is not allowed for entries that keep an
+        update listener (ours re-registers the webhook when options
+        change), so the reload is scheduled here.
+        """
+        if self.unique_id is None or not connection_updates:
+            return
+        entry = self.hass.config_entries.async_entry_for_domain_unique_id(
+            self.handler, self.unique_id,
+        )
+        if entry is None:
+            return
+        if (
+            self.hass.config_entries.async_update_entry(
+                entry, data={**entry.data, **connection_updates},
+            )
+            and entry.state is config_entries.ConfigEntryState.LOADED
+        ):
+            self.hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle manual setup initiated by the user."""
         if user_input is not None:
             mdns = user_input.get("mdns")
             host = user_input.get(CONF_HOST)
-            title = host or mdns or "WiCAN"
+            title = host or mdns or "MeatPi device"
+
+            # Prevent duplicate manual setups of the same device. A manually
+            # entered device has no MAC/device_id yet, so key off the normalized
+            # connection address the user provided.
+            manual_unique_id = _format_http_url(mdns or host, None) or (mdns or host)
+            if manual_unique_id:
+                await self.async_set_unique_id(manual_unique_id)
+                self._abort_if_unique_id_configured()
+
+            # The same device may already exist under a MAC-keyed unique_id
+            # (zeroconf discovery): match by connection address so a manual
+            # re-add cannot create a duplicate entry with its own webhook.
+            if self._entry_matching_address(_address_tokens(mdns, host)):
+                return self.async_abort(reason="already_configured")
+
             webhook_id = uuid4().hex
-            webhook_url = resolve_webhook_url(
-                self.hass,
-                webhook_id,
-                require_current_request=True,
-            )
+            try:
+                webhook_url = resolve_webhook_url(
+                    self.hass,
+                    webhook_id,
+                    require_current_request=True,
+                )
+            except NoURLAvailableError:
+                # This instance has no address at all a device could push
+                # to (no network address yet and no URL configured). A
+                # web server with SSL on does not end here: the resolver
+                # hands out its https address. A friendly abort beats
+                # "Unknown error occurred".
+                return self.async_abort(reason="no_url_available")
             entry_data = {
                 CONF_WEBHOOK_ID: webhook_id,
                 "webhook_url": webhook_url,
@@ -83,32 +207,54 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         return self.async_show_form(step_id="user", data_schema=data_schema)
 
-    async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> FlowResult:
+    async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
         """Handle zeroconf discovery."""
         name = discovery_info.name or ""
         properties = discovery_info.properties or {}
         host = discovery_info.host
         host_ip = _string_ip(discovery_info.ip_address)
-        # Zeroconf hostnames are fully qualified and end in a root-label dot
-        # ("wican_x.local."). Strip it so the stored mdns URL, the device
-        # configuration_url and the ".local" checks downstream all see a
-        # normal hostname.
+        # Zeroconf gives the host name as a fully qualified one, with a
+        # trailing dot ("wican_<id>.local."); the device reports its own
+        # address without it. Stored with the dot, every push changed the
+        # address back and every start of Home Assistant changed it again:
+        # a reload and two more registrations per start, and a dot at the
+        # end of the entry's title.
         hostname = (getattr(discovery_info, "hostname", "") or "").rstrip(".")
         port = discovery_info.port
 
         if not host and not host_ip:
             return self.async_abort(reason="no_host")
 
-        # Accept WiCAN based on provided mDNS: instance name or hostname
-        is_wican_instance = name == "WiCAN-WebServer"
-        is_wican_host = hostname.lower().startswith("wican_")
-        if not (is_wican_instance or is_wican_host):
-            _LOGGER.debug("Ignoring zeroconf service not matching WiCAN: name=%s hostname=%s", name, hostname)
+        # Contract v2: only the dedicated MeatPi service types are
+        # accepted (_wican._tcp / _meatpi._tcp). The legacy _http._tcp
+        # instance-name/hostname matching is gone — firmware below the
+        # supported minimum must be updated (a manual add still works and
+        # surfaces the firmware-update repair issue).
+        service_type = (getattr(discovery_info, "type", "") or "").lower()
+        if not service_type.startswith(("_wican.", "_meatpi.")):
+            _LOGGER.debug(
+                "Ignoring zeroconf service not matching a MeatPi device: name=%s hostname=%s type=%s",
+                name, hostname, service_type,
+            )
             return self.async_abort(reason="not_wican")
 
         # Extract MAC address and device_id from TXT records (from firmware)
         mac_address = properties.get("mac", b"").decode("utf-8") if isinstance(properties.get("mac"), bytes) else properties.get("mac", "")
         device_id = properties.get("device_id", b"").decode("utf-8") if isinstance(properties.get("device_id"), bytes) else properties.get("device_id", "")
+
+        # Device type from TXT records (newer firmware). Built-in and
+        # catalog-defined slugs are accepted; an unknown slug on a MeatPi
+        # service maps to the generic profile; legacy advertisements leave
+        # it unset and setup infers it from the reported hw_version.
+        raw_device_type = properties.get("device_type", "")
+        if isinstance(raw_device_type, bytes):
+            raw_device_type = raw_device_type.decode("utf-8", errors="replace")
+        if is_known_device_type(raw_device_type):
+            device_type: str | None = raw_device_type
+        elif service_type.startswith("_meatpi."):
+            device_type = DEVICE_TYPE_GENERIC
+        else:
+            device_type = None
 
         # Use MAC address as unique_id (most stable), fallback to device_id, then hostname
         if mac_address:
@@ -130,14 +276,25 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         host_url = _format_http_url(host_ip or host, port)
 
         await self.async_set_unique_id(unique_id)
-        # Pass the freshly seen address through: the stored host is a literal IP
-        # captured at first discovery, so without this it stays pointed at
-        # whatever lease the device happened to hold back then.
-        self._abort_if_unique_id_configured(
-            updates=_connection_updates(host_url, host_ip or host, mdns_url),
-        )
+        # If already configured, refresh the stored connection info from this
+        # discovery so IP/hostname changes propagate (discovery-update-info).
+        connection_updates = {
+            k: v
+            for k, v in {"mdns": mdns_url, CONF_HOST: host_url}.items()
+            if v
+        }
+        self._refresh_configured_entry(connection_updates)
+        self._abort_if_unique_id_configured()
 
-        _LOGGER.info("WiCAN discovered via Zeroconf: name=%s hostname=%s url=%s", name, hostname, mdns_url)
+        # The device may already exist as a manual entry keyed by its
+        # connection URL rather than this MAC: adopt the stable MAC-based
+        # unique_id on that entry instead of creating a duplicate.
+        if self._adopt_matching_entry(
+            _address_tokens(hostname, host, host_ip), unique_id, connection_updates,
+        ):
+            return self.async_abort(reason="already_configured")
+
+        _LOGGER.info("MeatPi device discovered via Zeroconf: name=%s hostname=%s url=%s", name, hostname, mdns_url)
 
         # Store discovery info for confirmation step
         self.discovered_mdns = mdns_url
@@ -146,24 +303,65 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self.discovered_unique_id = unique_id
         self.discovered_mac = mac_address
         self.discovered_device_id = device_id
+        self.discovered_device_type = device_type
+        # A device discovered while it still posts to an entry removed here
+        # is answered 410 Gone. With no entry left nothing else loads the
+        # removed webhooks after a restart of Home Assistant.
+        await async_get_removed_webhooks(self.hass)
+
+        # The card on the integrations page: without a name every discovered
+        # device stood there under the integration's name alone, and two
+        # devices could only be told apart by opening each.
+        self.context["title_placeholders"] = {
+            "name": self.discovered_name or "MeatPi device",
+        }
 
         return await self.async_step_zeroconf_confirm()
 
+    async def async_step_dhcp(self, discovery_info: DhcpServiceInfo) -> ConfigFlowResult:
+        """Correct a configured device's address when DHCP moves it.
+
+        Fork addition. Zeroconf only re-announces when the device chooses to,
+        so a device that quietly takes a new lease can leave the stored host
+        pointing at an address nothing answers on. This does not onboard
+        anything: setup still goes through zeroconf, which carries the TXT
+        records needed to build an entry.
+        """
+        mac = (discovery_info.macaddress or "").replace(":", "").replace("-", "").lower()
+        if not mac:
+            return self.async_abort(reason="no_mac")
+
+        await self.async_set_unique_id(mac)
+
+        host_url = _format_http_url(discovery_info.ip, None)
+        # Only non-empty values, so a lease without an address cannot blank
+        # the stored one. No mDNS name here: DHCP does not carry it.
+        self._refresh_configured_entry(
+            {k: v for k, v in {CONF_HOST: host_url, "ip": discovery_info.ip}.items() if v},
+        )
+        self._abort_if_unique_id_configured()
+
+        # Unknown device: leave onboarding to zeroconf.
+        return self.async_abort(reason="not_wican")
+
     async def async_step_zeroconf_confirm(
         self, user_input: dict[str, Any] | None = None,
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Handle user confirmation of discovered WiCAN device."""
         # Auto-add during onboarding for seamless setup
         if user_input is not None or not onboarding.async_is_onboarded(self.hass):
             webhook_id = uuid4().hex
-            webhook_url = resolve_webhook_url(
-                self.hass,
-                webhook_id,
-                require_current_request=True,
-            )
+            try:
+                webhook_url = resolve_webhook_url(
+                    self.hass,
+                    webhook_id,
+                    require_current_request=True,
+                )
+            except NoURLAvailableError:
+                return self.async_abort(reason="no_url_available")
 
             return self.async_create_entry(
-                title=self.discovered_name or "WiCAN",
+                title=self.discovered_name or "MeatPi device",
                 data={
                     k: v
                     for k, v in {
@@ -173,6 +371,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "webhook_url": webhook_url,
                         "mac": self.discovered_mac,
                         "device_id": self.discovered_device_id,
+                        CONF_DEVICE_TYPE: self.discovered_device_type,
                     }.items()
                     if v
                 },
@@ -187,47 +386,67 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="zeroconf_confirm",
             description_placeholders={
-                "name": self.discovered_name or "WiCAN",
+                "name": self.discovered_name or "MeatPi device",
                 "url": self.discovered_mdns or self.discovered_host or "Unknown",
             },
         )
 
-    async def async_step_dhcp(self, discovery_info: DhcpServiceInfo) -> FlowResult:
-        """Correct a configured device's address when DHCP moves it.
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None,
+    ) -> ConfigFlowResult:
+        """Handle reconfiguration of an existing entry (host/mDNS)."""
+        reconfigure_entry = self._get_reconfigure_entry()
 
-        Zeroconf only re-announces when the device chooses to, so a device that
-        quietly takes a new lease can leave the stored host pointing at an
-        address nothing answers on. This does not onboard anything: setup still
-        goes through zeroconf, which carries the TXT records needed to build an
-        entry.
-        """
-        mac = (discovery_info.macaddress or "").replace(":", "").replace("-", "").lower()
-        if not mac:
-            return self.async_abort(reason="no_mac")
+        if user_input is not None:
+            data = dict(reconfigure_entry.data)
+            mdns = user_input.get("mdns")
+            host = user_input.get(CONF_HOST)
+            if mdns:
+                data["mdns"] = _format_http_url(mdns, None) or mdns
+            if host:
+                data["host"] = _format_http_url(host, None) or host
+            # Scheduled explicitly: async_update_reload_and_abort is not
+            # allowed for entries that keep an update listener (ours
+            # re-registers the webhook when options change).
+            self.hass.config_entries.async_update_entry(
+                reconfigure_entry, data=data,
+            )
+            self.hass.config_entries.async_schedule_reload(
+                reconfigure_entry.entry_id,
+            )
+            return self.async_abort(reason="reconfigure_successful")
 
-        await self.async_set_unique_id(mac)
-
-        host_url = _format_http_url(discovery_info.ip, None)
-        self._abort_if_unique_id_configured(
-            updates=_connection_updates(host_url, discovery_info.ip, None),
+        current = reconfigure_entry.data
+        data_schema = vol.Schema(
+            {
+                vol.Required(
+                    "mdns", default=current.get("mdns", ""),
+                ): str,
+                vol.Optional(
+                    CONF_HOST, default=current.get("host", ""),
+                ): str,
+            },
         )
-
-        # Unknown device: leave onboarding to zeroconf.
-        return self.async_abort(reason="not_wican")
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=data_schema,
+        )
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry):
-        return WiCANOptionsFlow(config_entry)
+    def async_get_options_flow(
+        config_entry: config_entries.ConfigEntry,
+    ) -> MeatPiOptionsFlow:
+        return MeatPiOptionsFlow(config_entry)
 
 
-class WiCANOptionsFlow(config_entries.OptionsFlow):
+class MeatPiOptionsFlow(config_entries.OptionsFlow):
     """Options flow to configure WiCAN settings."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._initial_options = dict(config_entry.options)
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         if user_input is not None:
             return self.async_create_entry(title="", data=user_input)
 
@@ -241,23 +460,25 @@ class WiCANOptionsFlow(config_entries.OptionsFlow):
                     vol.Coerce(int),
                     vol.Range(min=MIN_POST_INTERVAL, max=MAX_POST_INTERVAL),
                 ),
+                vol.Required(
+                    CONF_HISTORY_SYNC,
+                    default=options.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC),
+                ): bool,
+                vol.Required(
+                    CONF_HISTORY_PREFER_LIVE,
+                    default=options.get(
+                        CONF_HISTORY_PREFER_LIVE, DEFAULT_HISTORY_PREFER_LIVE,
+                    ),
+                ): bool,
+                vol.Required(
+                    CONF_KEEP_LAST_VALUES,
+                    default=options.get(
+                        CONF_KEEP_LAST_VALUES, DEFAULT_KEEP_LAST_VALUES,
+                    ),
+                ): bool,
             },
         )
         return self.async_show_form(step_id="init", data_schema=data_schema)
-
-
-def _connection_updates(
-    host_url: str | None,
-    ip: str | None,
-    mdns_url: str | None,
-) -> dict[str, str]:
-    """Build the entry.data updates that point an entry at a seen address.
-
-    Only non-empty values are included, so a discovery that carries no mDNS name
-    cannot blank an existing one.
-    """
-    updates = {CONF_HOST: host_url, "ip": ip, "mdns": mdns_url}
-    return {key: value for key, value in updates.items() if value}
 
 
 def _format_http_url(address: str | None, port: int | None) -> str | None:

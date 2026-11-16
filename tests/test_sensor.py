@@ -27,7 +27,7 @@ async def test_sensor_entities_created(
     assert wifi_mode is not None
     assert wifi_mode.unique_id.endswith("_wifi_mode")
 
-    batt_voltage = entity_registry.async_get("sensor.wican_device_batt_voltage")
+    batt_voltage = entity_registry.async_get("sensor.wican_device_battery_voltage")
     assert batt_voltage is not None
     assert batt_voltage.unique_id.endswith("_batt_voltage")
 
@@ -61,7 +61,7 @@ async def test_sensor_states_update_from_webhook(
     assert wifi_mode_state is not None
     assert wifi_mode_state.state == "Station"
 
-    batt_voltage_state = hass.states.get("sensor.wican_device_batt_voltage")
+    batt_voltage_state = hass.states.get("sensor.wican_device_battery_voltage")
     assert batt_voltage_state is not None
     # Should normalize "12.5V" to 12.5
     assert batt_voltage_state.state == "12.5"
@@ -165,7 +165,7 @@ async def test_sensor_voltage_normalization(
         await client.post(f"/api/webhook/{webhook_id}", json=data)
         await hass.async_block_till_done()
 
-        batt_voltage_state = hass.states.get("sensor.wican_device_batt_voltage")
+        batt_voltage_state = hass.states.get("sensor.wican_device_battery_voltage")
         assert batt_voltage_state.state == expected_state
 
 
@@ -176,7 +176,7 @@ async def test_batt_voltage_sets_decimal_display_precision(
     """Test battery voltage sensor requests decimal display precision."""
     entity_registry = er.async_get(hass)
 
-    batt_voltage = entity_registry.async_get("sensor.wican_device_batt_voltage")
+    batt_voltage = entity_registry.async_get("sensor.wican_device_battery_voltage")
     assert batt_voltage is not None
     assert batt_voltage.options.get("sensor", {}).get("suggested_display_precision") == 1
 
@@ -188,7 +188,7 @@ async def test_sensor_state_restoration(
     """Test sensor state is restored on startup."""
     # Store a state before setup
     hass.states.async_set(
-        "sensor.wican_device_batt_voltage",
+        "sensor.wican_device_battery_voltage",
         "13.2",
         {"unit_of_measurement": "V"},
     )
@@ -206,13 +206,13 @@ async def test_sensor_state_restoration(
     with patch(
         "custom_components.wican.async_get_clientsession"
     ), patch(
-        "custom_components.wican.WiCANDataUpdateCoordinator.async_config_entry_first_refresh"
+        "custom_components.wican.MeatPiDataUpdateCoordinator.async_config_entry_first_refresh"
     ):
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
     
     # Check that states were restored
-    batt_voltage = hass.states.get("sensor.wican_device_batt_voltage")
+    batt_voltage = hass.states.get("sensor.wican_device_battery_voltage")
     assert batt_voltage is not None
     assert batt_voltage.state == "13.2"
     
@@ -224,10 +224,10 @@ async def test_sensor_state_restoration(
 def test_get_sensor_attributes_with_none_values():
     """Test get_sensor_attributes when status values are None."""
     from custom_components.wican.attributes import get_sensor_attributes
-    from custom_components.wican.sensor import WiCANSensorEntityDescription
+    from custom_components.wican.sensor import MeatPiSensorEntityDescription
     
     # Create entity description with extra_attributes
-    entity_desc = WiCANSensorEntityDescription(
+    entity_desc = MeatPiSensorEntityDescription(
         key="test_sensor",
         name="Test Sensor",
         extra_attributes=["attr1", "attr2", "attr3"]
@@ -294,8 +294,174 @@ async def test_sensor_state_restoration_with_normalization(hass: HomeAssistant) 
         await hass.async_block_till_done()
     
     # Check that sensor was created and has restored state
-    state = hass.states.get("sensor.wican_test_batt_voltage")
+    state = hass.states.get("sensor.wican_test_battery_voltage")
     assert state is not None
 
 
 
+
+
+async def test_missing_key_sensor_goes_unavailable_when_stale(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_webhook_data: dict,
+    hass_client,
+) -> None:
+    """A sensor absent from recent pushes still renders staleness flips.
+
+    Regression: sensors whose key was missing from the payload skipped
+    async_write_ha_state() on coordinator notifications, so when the
+    device went stale they kept showing their last value as available
+    while every sibling entity went unavailable.
+    """
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+
+    entry = init_integration
+    client = await hass_client()
+
+    # Full push: batt_voltage gets a value.
+    await client.post(
+        f"/api/webhook/{entry.data[CONF_WEBHOOK_ID]}", json=mock_webhook_data,
+    )
+    await hass.async_block_till_done()
+    live_state = hass.states.get("sensor.wican_device_battery_voltage").state
+    assert live_state not in ("unknown", "unavailable")
+
+    # Partial push replaces "status" without batt_voltage: the sensor
+    # keeps its last value (partial pushes are normal).
+    await client.post(
+        f"/api/webhook/{entry.data[CONF_WEBHOOK_ID]}",
+        json={"status": {"device_id": "test_device_123", "uptime": "01:00:05"}},
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.wican_device_battery_voltage").state == live_state
+
+    # Device goes silent past the staleness window: the sensor must flip
+    # to unavailable together with its siblings.
+    coordinator = entry.runtime_data.coordinator
+    coordinator._last_push = dt_util.utcnow() - timedelta(hours=3)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert (
+        hass.states.get("sensor.wican_device_battery_voltage").state == "unavailable"
+    )
+    assert hass.states.get("sensor.wican_device_uptime").state == "unavailable"
+
+    # A fresh push recovers it.
+    await client.post(
+        f"/api/webhook/{entry.data[CONF_WEBHOOK_ID]}", json=mock_webhook_data,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.wican_device_battery_voltage").state == live_state
+
+
+async def test_missing_pid_sensor_goes_unavailable_when_stale(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    hass_client,
+) -> None:
+    """A PID the vehicle stopped reporting still renders staleness flips."""
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+
+    entry = init_integration
+    client = await hass_client()
+    identity = {"device_id": "test_device_123", "uptime": "01:00:00"}
+
+    # A push carrying a PID creates its sensor; the entity picks up the
+    # value on the next coordinator notification, so push twice.
+    for _ in range(2):
+        await client.post(
+            f"/api/webhook/{entry.data[CONF_WEBHOOK_ID]}",
+            json={"status": identity, "autopid_data": {"RPM": 900}, "config": {}},
+        )
+        await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_pid_RPM",
+    )
+    assert entity_id is not None
+    assert hass.states.get(entity_id).state == "900"
+
+    # Later pushes no longer carry the PID; the value is kept.
+    await client.post(
+        f"/api/webhook/{entry.data[CONF_WEBHOOK_ID]}",
+        json={"status": identity},
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "900"
+
+    # Stale device: the orphaned PID sensor must go unavailable too.
+    coordinator = entry.runtime_data.coordinator
+    coordinator._last_push = dt_util.utcnow() - timedelta(hours=3)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert hass.states.get(entity_id).state == "unavailable"
+
+
+async def test_last_seen_sensor_tracks_pushes_and_survives_staleness(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    mock_webhook_data: dict,
+    hass_client,
+) -> None:
+    """Last seen shows the latest push time and stays available when stale."""
+    from datetime import timedelta
+
+    from homeassistant.util import dt as dt_util
+
+    entry = init_integration
+
+    # No push yet: the sensor exists, available, with no value.
+    state = hass.states.get("sensor.wican_device_last_seen")
+    assert state is not None
+    assert state.state == "unknown"
+
+    client = await hass_client()
+    before = dt_util.utcnow()
+    await client.post(
+        f"/api/webhook/{entry.data[CONF_WEBHOOK_ID]}", json=mock_webhook_data,
+    )
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.wican_device_last_seen")
+    seen = dt_util.parse_datetime(state.state)
+    assert seen is not None
+    # The state renders at second precision; allow for the truncation.
+    assert before - timedelta(seconds=1) <= seen <= dt_util.utcnow()
+
+    # Stale device: siblings go unavailable, Last seen keeps its
+    # timestamp — its whole purpose is dating the stale readings.
+    coordinator = entry.runtime_data.coordinator
+    coordinator._last_push = seen - timedelta(hours=3)
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert (
+        hass.states.get("sensor.wican_device_battery_voltage").state == "unavailable"
+    )
+    last_seen_state = hass.states.get("sensor.wican_device_last_seen")
+    assert last_seen_state.state != "unavailable"
+    assert dt_util.parse_datetime(last_seen_state.state) is not None
+
+
+async def test_static_entities_use_translated_names(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+) -> None:
+    """Static entities show their translated names, not raw keys.
+
+    Regression (L11): _attr_name was always set from the description
+    key, and Entity resolves _attr_name BEFORE platform translations —
+    users saw "batt_voltage" instead of "Battery Voltage" everywhere.
+    """
+    state = hass.states.get("sensor.wican_device_battery_voltage")
+    assert state is not None
+    assert state.attributes["friendly_name"] == "WiCAN Device Battery Voltage"
+
+    ble = hass.states.get("binary_sensor.wican_device_bluetooth_enabled")
+    assert ble is not None
+    assert ble.attributes["friendly_name"] == "WiCAN Device Bluetooth Enabled"

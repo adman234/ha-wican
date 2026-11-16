@@ -1,26 +1,37 @@
 {
-    "domain": "wican",
-    "name": "WiCAN",
-    "codeowners": ["@jay-oswald"],
-    "config_flow": true,
-    "dependencies": ["webhook"],
-    "dhcp": [
-        {
-            "registered_devices": true
-        }
-    ],
-    "documentation": "https://github.com/adman234/ha-wican",
-    "integration_type": "device",
-    "iot_class": "local_push",
-    "issue_tracker": "https://github.com/adman234/ha-wican/issues",
-    "requirements": [],
-    "version": "1.1.0",
-    "zeroconf": [
-        {
-            "type": "_wican._tcp.local."
-        },
-        {
-            "type": "_http._tcp.local."
-        }
-    ]
+  "domain": "wican",
+  "name": "MeatPi",
+  "after_dependencies": [
+    "recorder",
+    "http",
+    "frontend"
+  ],
+  "codeowners": [
+    "@meatpiHQ",
+    "@jay-oswald"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "webhook"
+  ],
+  "dhcp": [
+    {
+      "registered_devices": true
+    }
+  ],
+  "documentation": "https://github.com/adman234/ha-wican",
+  "integration_type": "device",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/adman234/ha-wican/issues",
+  "quality_scale": "platinum",
+  "requirements": [],
+  "version": "3.0.0.1",
+  "zeroconf": [
+    {
+      "type": "_meatpi._tcp.local."
+    },
+    {
+      "type": "_wican._tcp.local."
+    }
+  ]
 }

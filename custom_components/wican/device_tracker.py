@@ -7,30 +7,51 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
-from homeassistant.components.device_tracker import SourceType, TrackerEntity
+from homeassistant.components.device_tracker import TrackerEntity
+from homeassistant.components.device_tracker.const import SourceType
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import (
+    DOMAIN,
+    GPS_ACCURACY_THRESHOLD,
+    MAX_GPS_LATITUDE,
+    MAX_GPS_LONGITUDE,
+    MIN_GPS_LATITUDE,
+    MIN_GPS_LONGITUDE,
+)
+from .coordinator import MeatPiDataUpdateCoordinator
 
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-    from . import WiCANConfigEntry
+    from . import MeatPiConfigEntry
 
 _LOGGER = logging.getLogger(__name__)
 
-# Entity will be named "WiCAN Device Location" with has_entity_name=True
-TRACKER_NAME = "Location"
+# Push-based integration; entities are read-only and never poll the device.
+PARALLEL_UPDATES = 0
+
+
+def _as_finite_float(value: Any) -> float | None:
+    """Best-effort float conversion, rejecting bools and non-finite values."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if isfinite(result) else None
 
 
 async def async_setup_entry(
     _hass: HomeAssistant,
-    config_entry: WiCANConfigEntry,
+    config_entry: MeatPiConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up the device tracker platform.
@@ -40,13 +61,15 @@ async def async_setup_entry(
     """
 
     # Always create the tracker entity - it will show as unavailable if no GPS data
-    entity = WiCANDeviceTrackerEntity(config_entry)
+    entity = MeatPiDeviceTrackerEntity(config_entry)
     async_add_entities([entity])
 
     _LOGGER.debug("Device tracker entity created for %s", config_entry.title)
 
 
-class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
+class MeatPiDeviceTrackerEntity(
+    CoordinatorEntity[MeatPiDataUpdateCoordinator], TrackerEntity, RestoreEntity,
+):
     """Represents the GPS location of the WiCAN device.
 
     This entity tracks the physical location of the WiCAN device using
@@ -54,12 +77,12 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
     """
 
     _attr_has_entity_name = True
-    _attr_name = TRACKER_NAME
+    _attr_translation_key = "location"
     _attr_icon = "mdi:map-marker"
 
-    def __init__(self, config_entry: WiCANConfigEntry) -> None:
+    def __init__(self, config_entry: MeatPiConfigEntry) -> None:
         """Initialize the device tracker entity."""
-        # Initialize CoordinatorEntity directly, not WiCANEntity (which requires entity_description)
+        # Initialize CoordinatorEntity directly, not MeatPiEntity (which requires entity_description)
         CoordinatorEntity.__init__(self, config_entry.runtime_data.coordinator)
 
         self.config_entry = config_entry
@@ -72,7 +95,6 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
         self._attr_latitude: float | None = None
         self._attr_longitude: float | None = None
         self._attr_location_accuracy: int = 0
-        self._attr_location_name: str | None = None
 
         # Additional attributes
         self._altitude: float | None = None
@@ -80,7 +102,7 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
         self._heading: float | None = None
 
     @property
-    def device_info(self):
+    def device_info(self) -> DeviceInfo:
         """Return device info for this entity."""
         info = self.config_entry.data
         device_id = info.get("device_id") or self.config_entry.entry_id
@@ -88,23 +110,32 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
         if not isinstance(config_url, str) or not config_url.startswith("http"):
             config_url = None
 
-        device_info_dict = {
-            "identifiers": {(DOMAIN, device_id)},
-            "manufacturer": "MeatPi",
-            "model": info.get("hw_version", "Unknown"),
-            "name": "WiCAN Device",
-            "sw_version": info.get("fw_version", "Unknown"),
-            "configuration_url": config_url,
-        }
+        # Derive manufacturer/model exactly like MeatPiEntity.device_info:
+        # the tracker registers against the same device, and a mismatch
+        # makes the registry entry flip-flop depending on which entity
+        # registered last (a catalog-branded product showed "MeatPi").
+        profile = self.config_entry.runtime_data.device_profile
+        device_info = DeviceInfo(
+            identifiers={(DOMAIN, device_id)},
+            manufacturer=profile.manufacturer,
+            model=info.get("hw_version") or profile.model,
+            # Match the device name used by every other WiCAN entity so the
+            # tracker shares their device. Existing installs keep their
+            # already-registered entity_id (HA pins it at creation); only new
+            # installs pick up the consistent, title-based entity_id.
+            name=self.config_entry.title,
+            sw_version=info.get("fw_version", "Unknown"),
+            configuration_url=config_url,
+        )
 
         mac_address = info.get("mac")
         if mac_address:
-            device_info_dict["connections"] = {(CONNECTION_NETWORK_MAC, mac_address)}
+            device_info["connections"] = {(CONNECTION_NETWORK_MAC, mac_address)}
 
         if info.get("device_id"):
-            device_info_dict["serial_number"] = info.get("device_id")
+            device_info["serial_number"] = info.get("device_id")
 
-        return DeviceInfo(**device_info_dict)
+        return device_info
 
     @property
     def source_type(self) -> SourceType:
@@ -127,11 +158,6 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
         return self._attr_location_accuracy
 
     @property
-    def location_name(self) -> str | None:
-        """Return the name of the current location (zone name if in zone)."""
-        return self._attr_location_name
-
-    @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return entity specific state attributes."""
         attrs = {}
@@ -149,10 +175,13 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
     def available(self) -> bool:
         """Return if entity is available.
 
-        Entity is available if we have valid GPS coordinates.
+        Entity is available if we have valid GPS coordinates and the
+        device is pushing. With the keep-last-values option on, the last
+        known location stays while the device is away: where a parked
+        car is matters most exactly then.
         """
         return (
-            self.coordinator.last_update_success
+            (self.coordinator.last_update_success or self.coordinator.keep_last_values)
             and self._attr_latitude is not None
             and self._attr_longitude is not None
         )
@@ -160,60 +189,76 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
     @callback
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator."""
-        gps_data = self.coordinator.data.get("gps", {})
+        data = self.coordinator.data or {}
+        gps_data = data.get("gps", {})
 
-        if not gps_data:
-            # No GPS data available
+        if isinstance(gps_data, dict) and gps_data:
+            # Every field is parsed independently so one malformed field can
+            # never take the others (or the whole tracker) down with it.
+            self._apply_gps_fix(gps_data)
+        else:
             _LOGGER.debug("No GPS data in coordinator update")
+
+        # Written even without a fix in this notification: availability
+        # flips (the staleness health-check, the keep-last-values option)
+        # must render on a tracker showing a restored location too.
+        self.async_write_ha_state()
+
+    def _apply_gps_fix(self, gps_data: dict[str, Any]) -> None:
+        """Apply a GPS fix from the device, ignoring anything unusable."""
+        lat = _as_finite_float(gps_data.get("latitude"))
+        lon = _as_finite_float(gps_data.get("longitude"))
+
+        if lat is None or lon is None:
+            if gps_data.get("latitude") is not None or gps_data.get("longitude") is not None:
+                _LOGGER.debug(
+                    "Ignoring GPS fix with unusable coordinates: lat=%r, lon=%r",
+                    gps_data.get("latitude"),
+                    gps_data.get("longitude"),
+                )
             return
 
-        # Update GPS coordinates
-        latitude = gps_data.get("latitude")
-        longitude = gps_data.get("longitude")
+        if not (
+            MIN_GPS_LATITUDE <= lat <= MAX_GPS_LATITUDE
+            and MIN_GPS_LONGITUDE <= lon <= MAX_GPS_LONGITUDE
+        ):
+            _LOGGER.warning(
+                "Invalid GPS coordinates: lat=%s, lon=%s (out of range)", lat, lon,
+            )
+            return
 
-        if latitude is not None and longitude is not None:
-            try:
-                # Validate coordinates are within valid ranges
-                lat = float(latitude)
-                lon = float(longitude)
+        accuracy = _as_finite_float(gps_data.get("accuracy"))
+        accuracy_m = int(accuracy) if accuracy is not None and accuracy > 0 else 0
 
-                if -90 <= lat <= 90 and -180 <= lon <= 180:
-                    self._attr_latitude = lat
-                    self._attr_longitude = lon
+        # A very poor fix (cold start, parking garage) must not teleport an
+        # already-located vehicle; accept anything when we have no location yet.
+        if (
+            self._attr_latitude is not None
+            and accuracy_m > GPS_ACCURACY_THRESHOLD
+        ):
+            _LOGGER.debug(
+                "Ignoring low-accuracy GPS fix (%sm > %sm threshold)",
+                accuracy_m,
+                GPS_ACCURACY_THRESHOLD,
+            )
+            return
 
-                    # Update accuracy (default to 0 if not provided)
-                    accuracy = gps_data.get("accuracy", 0)
-                    self._attr_location_accuracy = int(accuracy) if accuracy else 0
+        self._attr_latitude = lat
+        self._attr_longitude = lon
+        self._attr_location_accuracy = accuracy_m
 
-                    # Update optional attributes
-                    self._altitude = gps_data.get("altitude")
-                    if self._altitude is not None:
-                        self._altitude = float(self._altitude)
+        # Optional attributes: unusable values clear the attribute rather than
+        # retaining a stale reading from a previous fix.
+        self._altitude = _as_finite_float(gps_data.get("altitude"))
+        self._speed = _as_finite_float(gps_data.get("speed"))
+        self._heading = _as_finite_float(gps_data.get("heading"))
 
-                    self._speed = gps_data.get("speed")
-                    if self._speed is not None:
-                        self._speed = float(self._speed)
-
-                    self._heading = gps_data.get("heading")
-                    if self._heading is not None:
-                        self._heading = float(self._heading)
-
-                    _LOGGER.debug(
-                        "Updated GPS location: %s, %s (accuracy: %sm)",
-                        self._attr_latitude,
-                        self._attr_longitude,
-                        self._attr_location_accuracy,
-                    )
-                else:
-                    _LOGGER.warning(
-                        "Invalid GPS coordinates: lat=%s, lon=%s (out of range)",
-                        lat,
-                        lon,
-                    )
-            except (ValueError, TypeError) as err:
-                _LOGGER.warning("Failed to parse GPS data: %s", err)
-
-        self.async_write_ha_state()
+        _LOGGER.debug(
+            "Updated GPS location: %s, %s (accuracy: %sm)",
+            self._attr_latitude,
+            self._attr_longitude,
+            self._attr_location_accuracy,
+        )
 
     async def async_added_to_hass(self) -> None:
         """Restore last known location when entity is added."""
@@ -222,14 +267,20 @@ class WiCANDeviceTrackerEntity(CoordinatorEntity, TrackerEntity, RestoreEntity):
         # Restore last known GPS location
         last_state = await self.async_get_last_state()
         if last_state:
-            # Restore coordinates
-            if "latitude" in last_state.attributes:
-                with contextlib.suppress(ValueError, TypeError):
-                    self._attr_latitude = float(last_state.attributes["latitude"])
-
-            if "longitude" in last_state.attributes:
-                with contextlib.suppress(ValueError, TypeError):
-                    self._attr_longitude = float(last_state.attributes["longitude"])
+            # Restore coordinates as a validated pair: a corrupt restore
+            # (lat=999, NaN, one coordinate missing) gets the same range
+            # gate as a live fix instead of resurrecting an impossible
+            # location as an available tracker.
+            lat = _as_finite_float(last_state.attributes.get("latitude"))
+            lon = _as_finite_float(last_state.attributes.get("longitude"))
+            if (
+                lat is not None
+                and lon is not None
+                and MIN_GPS_LATITUDE <= lat <= MAX_GPS_LATITUDE
+                and MIN_GPS_LONGITUDE <= lon <= MAX_GPS_LONGITUDE
+            ):
+                self._attr_latitude = lat
+                self._attr_longitude = lon
 
             # Restore accuracy
             if "gps_accuracy" in last_state.attributes:

@@ -1,0 +1,55 @@
+{
+  "entity": {
+    "sensor": {
+      "batt_voltage": {
+        "default": "mdi:car-battery"
+      },
+      "battery_soc_pct": {
+        "default": "mdi:battery-charging-high"
+      },
+      "battery_temp_min_c": {
+        "default": "mdi:thermometer-low"
+      },
+      "battery_temp_max_c": {
+        "default": "mdi:thermometer-high"
+      },
+      "egmp_car_model_detected": {
+        "default": "mdi:car-info"
+      },
+      "wifi_mode": {
+        "default": "mdi:wifi"
+      },
+      "vpn_status": {
+        "default": "mdi:shield-key"
+      },
+      "uptime": {
+        "default": "mdi:clock-outline"
+      }
+    },
+    "binary_sensor": {
+      "can_ready_state": {
+        "default": "mdi:car-electric"
+      },
+      "precondition_requested": {
+        "default": "mdi:thermometer-auto"
+      },
+      "precondition_active": {
+        "default": "mdi:heat-wave"
+      },
+      "ecu_status": {
+        "default": "mdi:car-connected"
+      },
+      "ble_status": {
+        "default": "mdi:bluetooth"
+      }
+    },
+    "button": {
+      "sync_time": {
+        "default": "mdi:clock-check-outline"
+      },
+      "refresh_definitions": {
+        "default": "mdi:database-sync"
+      }
+    }
+  }
+}

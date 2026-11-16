@@ -512,7 +512,7 @@ async def test_pid_sensor_invalid_unit_normalization(
     with patch(
         "custom_components.wican.async_get_clientsession"
     ), patch(
-        "custom_components.wican.WiCANDataUpdateCoordinator.async_config_entry_first_refresh"
+        "custom_components.wican.MeatPiDataUpdateCoordinator.async_config_entry_first_refresh"
     ):
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
@@ -550,7 +550,7 @@ async def test_pid_sensor_device_class_normalization_rpm_speed_mismatch(
     with patch(
         "custom_components.wican.async_get_clientsession"
     ), patch(
-        "custom_components.wican.WiCANDataUpdateCoordinator.async_config_entry_first_refresh"
+        "custom_components.wican.MeatPiDataUpdateCoordinator.async_config_entry_first_refresh"
     ):
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
@@ -585,7 +585,7 @@ async def test_pid_sensor_invalid_device_class_string(
     with patch(
         "custom_components.wican.async_get_clientsession"
     ), patch(
-        "custom_components.wican.WiCANDataUpdateCoordinator.async_config_entry_first_refresh"
+        "custom_components.wican.MeatPiDataUpdateCoordinator.async_config_entry_first_refresh"
     ):
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
@@ -704,7 +704,7 @@ async def test_sensor_invalid_voltage_format(
         await client.post(f"/api/webhook/{webhook_id}", json=data)
         await hass.async_block_till_done()
 
-        batt_voltage_state = hass.states.get("sensor.wican_device_batt_voltage")
+        batt_voltage_state = hass.states.get("sensor.wican_device_battery_voltage")
         # Normalization should handle invalid values gracefully
         # Invalid values pass through as-is
         assert batt_voltage_state.state in (invalid_voltage, "unknown", expected)
@@ -996,7 +996,7 @@ async def test_pid_sensor_invalid_device_class_unit_combo_filtered(
     with patch(
         "custom_components.wican.async_get_clientsession"
     ), patch(
-        "custom_components.wican.WiCANDataUpdateCoordinator.async_config_entry_first_refresh"
+        "custom_components.wican.MeatPiDataUpdateCoordinator.async_config_entry_first_refresh"
     ):
         assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
         await hass.async_block_till_done()
@@ -1016,3 +1016,56 @@ async def test_pid_sensor_invalid_device_class_unit_combo_filtered(
         # Device class "temperature" should be filtered because bananas is not valid
         assert test_state.attributes.get("device_class") is None
 
+
+
+def test_pid_enabled_by_default_policy() -> None:
+    """High-volume per-cell PID sensors default to disabled (entity-disabled-by-default)."""
+    from custom_components.wican.sensor import _pid_enabled_by_default
+
+    # Regular sensors stay enabled.
+    assert _pid_enabled_by_default("SPEED") is True
+    assert _pid_enabled_by_default("HV_A") is True
+    assert _pid_enabled_by_default("HV_C_V_MAX") is True
+
+    # Per-cell voltage / deterioration sensors are disabled by default.
+    assert _pid_enabled_by_default("HV_C_V_001") is False
+    assert _pid_enabled_by_default("HV_C_V_188") is False
+    assert _pid_enabled_by_default("HV_C_D_042") is False
+
+
+async def test_changed_pid_config_persists_without_new_pid(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """A corrected unit/class on a known PID persists without a new PID.
+
+    Regression: config was only persisted when the same push also
+    discovered a NEW PID, so fixing a wrong unit on the device reverted
+    to the stale stored unit after every Home Assistant restart.
+    """
+    mock_config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    def push(data: dict) -> None:
+        mock_config_entry.runtime_data.coordinator.handle_webhook_data(data)
+        async_dispatcher_send(hass, "wican", "test_webhook_id", data)
+
+    # First push creates the PID with a (wrong) unit.
+    push({
+        "autopid_data": {"coolant": 90},
+        "config": {"coolant": {"unit": "°F", "class": "temperature"}},
+    })
+    await hass.async_block_till_done()
+    entry = hass.config_entries.async_get_entry(mock_config_entry.entry_id)
+    assert entry.data["config"]["coolant"]["unit"] == "°F"
+
+    # The user fixes the unit on the device; no new PID in this push.
+    push({
+        "autopid_data": {"coolant": 90},
+        "config": {"coolant": {"unit": "°C", "class": "temperature"}},
+    })
+    await hass.async_block_till_done()
+
+    entry = hass.config_entries.async_get_entry(mock_config_entry.entry_id)
+    assert entry.data["config"]["coolant"]["unit"] == "°C"
