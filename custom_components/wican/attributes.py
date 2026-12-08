@@ -120,7 +120,8 @@ SENSOR_DESCRIPTIONS: tuple[MeatPiSensorEntityDescription, ...] = (
 
 BINARY_SENSOR_DESCRIPTIONS: tuple[MeatPiBinarySensorEntityDescription, ...] = (
     MeatPiBinarySensorEntityDescription(
-        # "Ready" / "Not Ready", from the car's power state frame on CAN.
+        # On only for "Ready", from the car's power state frame on CAN. Newer
+        # firmware names the other power states instead of saying "Not Ready".
         key="can_ready_state",
         translation_key="can_ready_state",
         device_class=BinarySensorDeviceClass.RUNNING,

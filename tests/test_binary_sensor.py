@@ -186,6 +186,28 @@ def test_is_true_status_with_non_string():
     assert is_true_status([]) is False
 
 
+def test_is_true_status_car_power_state_names():
+    """Car Ready is on only for "Ready", in the old and the new vocabulary.
+
+    Firmware before wicant-i-precondition PR 136 sends "Ready" / "Not Ready";
+    from that PR on, can_ready_state names every power state.
+    """
+    from custom_components.wican.binary_sensor import is_true_status
+
+    assert is_true_status("Ready") is True
+    for state in (
+        "Not Ready",
+        "Off (Asleep)",
+        "Off (Awake)",
+        "ON (Not Ready)",
+        "Charging Session",
+        "Remote Wake",
+        "Undocumented",
+        "Unknown",
+    ):
+        assert is_true_status(state) is False, state
+
+
 async def test_binary_sensor_state_restoration_with_none_initial(
     hass: HomeAssistant,
     mock_config_entry: MockConfigEntry,

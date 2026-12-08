@@ -24,7 +24,9 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 PARALLEL_UPDATES = 0
 
-# "ready" is can_ready_state; its other value is "Not Ready".
+# "ready" is can_ready_state's READY value. Every other value is off: "Not Ready"
+# from older firmware, and from firmware with wicant-i-precondition PR 136 the
+# names of the other power states ("ON (Not Ready)", "Charging Session", ...).
 TRUE_STRINGS = {"enable", "true", "online", "ready"}
 
 def is_true_status(value: Any) -> bool:
