@@ -1,12 +1,13 @@
-# Test requirements for WiCAN integration
-pytest>=7.4.0
-pytest-asyncio>=0.21.0
-pytest-cov>=4.1.0
-pytest-homeassistant-custom-component>=0.13.0
-homeassistant>=2024.1.0
+# Test requirements for WiCAN integration, pinned so CI tests the code and not
+# whatever was released that day; Renovate moves the pins in its own PRs.
+# pytest-homeassistant-custom-component pins homeassistant, pytest,
+# pytest-asyncio and pytest-cov to the versions it was built against, so they
+# are not listed here (a separate pin would conflict as soon as one moved).
+pytest-homeassistant-custom-component==0.13.375
 # The frontend's files, for the tests of the GPS track card
 # (tests/test_frontend_card.py). Home Assistant installs this package at
 # run time; a test environment has it only when it is asked for here.
-home-assistant-frontend
-ruff>=0.14.0
-mypy>=1.8.0
+# Keep it at the version Home Assistant's frontend manifest names.
+home-assistant-frontend==20261125.5
+ruff==0.17.6
+mypy==2.4.1
