@@ -545,66 +545,42 @@ class MeatPiUpdateEntity(MeatPiEntity, UpdateEntity):
         url = f"{device_host.rstrip('/')}{OTA_LEGACY_ENDPOINT}"
         _LOGGER.debug("Uploading firmware %s (%d bytes) to %s", firmware_filename, len(firmware_data), url)
 
+        # Fork: build the multipart body by hand instead of with aiohttp.FormData.
+        # The legacy handler (main/config_server.c) is not a multipart parser: it
+        # looks for the Content-Type line and takes what follows the next blank
+        # line as the image. FormData sends Content-Type before
+        # Content-Disposition, so the device would flash header text, reject it
+        # and answer 500. Content-Type must stay the last part header.
+        boundary = f"----wican-ha-{secrets.token_hex(16)}"
+        header = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{OTA_FORM_FIELD}"; filename="{firmware_filename}"\r\n'
+            "Content-Type: application/octet-stream\r\n"
+            "\r\n"
+        ).encode()
+        footer = f"\r\n--{boundary}--\r\n".encode()
+        body = header + firmware_data + footer
+
+        _LOGGER.debug(
+            "Firmware multipart body size: %d bytes (boundary=%s)",
+            len(body),
+            boundary,
+        )
+
         try:
-            # Attempt 1: regular multipart upload (may use chunked transfer encoding).
-            # Now that device firmware supports multipart+chunked, prefer this simpler path.
-            try:
-                async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
-                    form_data = aiohttp.FormData()
-                    form_data.add_field(
-                        OTA_FORM_FIELD,
-                        firmware_data,
-                        filename=firmware_filename,
-                        content_type="application/octet-stream",
-                    )
-
-                    response = await session.post(
-                        url,
-                        data=form_data,
-                        headers={
-                            "Accept": "*/*",
-                            "Connection": "keep-alive",
-                        },
-                    )
-                    response.raise_for_status()
-                    await response.text()
-            except (TimeoutError, aiohttp.ClientError) as err:
-                # Attempt 2: fallback to fixed Content-Length multipart body.
-                # Useful for devices/firmwares that still struggle with chunked uploads.
-                _LOGGER.warning(
-                    "Initial firmware upload attempt failed (%s). Retrying with fixed Content-Length multipart body.",
-                    err,
+            async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
+                response = await session.post(
+                    url,
+                    data=body,
+                    headers={
+                        "Accept": "*/*",
+                        "Connection": "keep-alive",
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "Content-Length": str(len(body)),
+                    },
                 )
-
-                boundary = f"----wican-ha-{secrets.token_hex(16)}"
-                header = (
-                    f"--{boundary}\r\n"
-                    f'Content-Disposition: form-data; name="{OTA_FORM_FIELD}"; filename="{firmware_filename}"\r\n'
-                    "Content-Type: application/octet-stream\r\n"
-                    "\r\n"
-                ).encode()
-                footer = f"\r\n--{boundary}--\r\n".encode()
-                body = header + firmware_data + footer
-
-                _LOGGER.debug(
-                    "Firmware multipart body size: %d bytes (boundary=%s)",
-                    len(body),
-                    boundary,
-                )
-
-                async with asyncio.timeout(FIRMWARE_UPLOAD_TIMEOUT):
-                    response = await session.post(
-                        url,
-                        data=body,
-                        headers={
-                            "Accept": "*/*",
-                            "Connection": "keep-alive",
-                            "Content-Type": f"multipart/form-data; boundary={boundary}",
-                            "Content-Length": str(len(body)),
-                        },
-                    )
-                    response.raise_for_status()
-                    await response.text()
+                response.raise_for_status()
+                await response.text()
 
             _LOGGER.info("Firmware uploaded successfully to device")
 
