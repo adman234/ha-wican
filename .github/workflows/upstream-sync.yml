@@ -1,0 +1,148 @@
+# Weekly merge of the upstream repository into this fork.
+#
+# The upstream and its branch are read from GitHub on every run (this fork's
+# parent and the parent's default branch), so a moved upstream or a new
+# default branch is followed without editing this file.
+#
+#   * Nothing new upstream -> nothing happens; a sync PR or conflict issue left
+#                             open from an earlier run is closed.
+#   * Upstream merges      -> the merge is pushed to the sync/upstream branch
+#                             with one "Sync upstream" PR. The tests and
+#                             hassfest are started on that branch from here
+#                             (a PR the workflow token opens starts no
+#                             workflows itself), so their checks show on the PR.
+#                             Merge it with a merge commit, not a squash.
+#   * Conflicts            -> one "Upstream sync conflict" issue (label
+#                             upstream-drift) lists the files. Merge by hand,
+#                             as in the issue, and the next run closes it.
+#
+# Mondays 06:00 UTC, or by hand.
+name: upstream-sync
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # push the sync/upstream branch
+      pull-requests: write # open, update or close the sync PR
+      issues: write # the conflict issue
+      actions: write # start the tests and hassfest on the sync branch
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SYNC_BRANCH: sync/upstream
+      LABEL: upstream-drift
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: true # needed to push the sync branch
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          read -r parent branch < <(gh api "repos/$GITHUB_REPOSITORY" --jq '"\(.parent.full_name) \(.parent.default_branch)"')
+          if [ -z "$parent" ] || [ "$parent" = "null" ]; then
+            echo "::error::$GITHUB_REPOSITORY has no parent repository."
+            exit 1
+          fi
+          echo "Upstream: $parent ($branch)" >> "$GITHUB_STEP_SUMMARY"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$parent.git"
+          git fetch --no-tags upstream "$branch"
+          short=$(git rev-parse --short "upstream/$branch")
+          {
+            echo "parent=$parent"
+            echo "branch=$branch"
+            echo "upstream_head=$short"
+          } >> "$GITHUB_OUTPUT"
+          behind=$(git rev-list --count "HEAD..upstream/$branch")
+          if [ "$behind" -eq 0 ]; then
+            echo "result=current" >> "$GITHUB_OUTPUT"
+            echo "Up to date with upstream." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          git switch -c "$SYNC_BRANCH"
+          if git merge --no-edit -m "Merge upstream $parent $branch ($short)" "upstream/$branch"; then
+            echo "result=merged" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          conflicts=$(git diff --name-only --diff-filter=U)
+          git merge --abort
+          {
+            echo "result=conflict"
+            echo "conflicts<<EOF"
+            echo "$conflicts"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Close what an earlier run left open
+        if: steps.merge.outputs.result != 'conflict'
+        env:
+          RESULT: ${{ steps.merge.outputs.result }}
+        run: |
+          for issue in $(gh issue list --label "$LABEL" --state open --json number --jq '.[].number'); do
+            gh issue close "$issue" --comment "Upstream merges cleanly again (run $RUN_URL)."
+          done
+          if [ "$RESULT" = "current" ]; then
+            for pr in $(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[].number'); do
+              gh pr close "$pr" --delete-branch --comment "The fork has every upstream commit now; nothing left to merge."
+            done
+          fi
+
+      - name: Push the branch, open or update the PR, start the checks
+        if: steps.merge.outputs.result == 'merged'
+        env:
+          PARENT: ${{ steps.merge.outputs.parent }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+          HEAD_SHORT: ${{ steps.merge.outputs.upstream_head }}
+          BEHIND: ${{ steps.merge.outputs.behind }}
+        run: |
+          git push --force origin "$SYNC_BRANCH"
+          # shellcheck disable=SC2016 # backticks are Markdown, not expansions
+          body=$(printf 'Merges %s commits of upstream `%s` (`%s` at `%s`) into the fork.\n\nThe tests and hassfest run on this branch (started by the sync run, since a PR opened by the workflow token starts no workflows); their checks show below.\n\nMerge with a **merge commit**, not a squash, so the fork keeps upstream history.\n\nRun: %s' "$BEHIND" "$PARENT" "$BRANCH" "$HEAD_SHORT" "$RUN_URL")
+          pr=$(gh pr list --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$pr" ]; then
+            gh pr edit "$pr" --title "Sync upstream ($HEAD_SHORT)" --body "$body"
+          else
+            base=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+            gh pr create --base "$base" --head "$SYNC_BRANCH" \
+              --title "Sync upstream ($HEAD_SHORT)" --body "$body"
+          fi
+          gh workflow run tests.yml --ref "$SYNC_BRANCH"
+          gh workflow run hassfest.yaml --ref "$SYNC_BRANCH"
+
+      - name: Report the conflict (one issue, kept up to date)
+        if: steps.merge.outputs.result == 'conflict'
+        env:
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          PARENT: ${{ steps.merge.outputs.parent }}
+          BRANCH: ${{ steps.merge.outputs.branch }}
+          HEAD_SHORT: ${{ steps.merge.outputs.upstream_head }}
+        run: |
+          gh label create "$LABEL" --color B60205 --description "Upstream changes need a manual merge" --force
+          # shellcheck disable=SC2016 # backticks are Markdown, not expansions
+          body=$(printf 'Upstream `%s` (`%s` at `%s`) does not merge cleanly. Conflicting files:\n\n```\n%s\n```\n\nMerge by hand on a branch and open a PR (merge commit):\n\n```\ngit fetch https://github.com/%s.git %s\ngit switch -c sync/upstream-manual origin/main\ngit merge FETCH_HEAD\n```\n\nUpstream tests that do not hold for the fork go in the skip sets in tests/conftest.py, with their reason. The next sync run closes this issue once upstream merges cleanly.\n\nRun: %s' "$PARENT" "$BRANCH" "$HEAD_SHORT" "$CONFLICTS" "$PARENT" "$BRANCH" "$RUN_URL")
+          issue=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$issue" ]; then
+            gh issue edit "$issue" --title "Upstream sync conflict ($HEAD_SHORT)"
+            gh issue comment "$issue" --body "$body"
+          else
+            gh issue create --title "Upstream sync conflict ($HEAD_SHORT)" --label "$LABEL" --body "$body"
+          fi
+          echo "Conflict reported in an issue: $(echo "$CONFLICTS" | wc -l) file(s)." >> "$GITHUB_STEP_SUMMARY"
