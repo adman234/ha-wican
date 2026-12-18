@@ -42,11 +42,41 @@ _STOCK_FIRMWARE_TESTS = {
 }
 
 
+# Fork: upstream tests whose setup does not hold for what this fork changed on
+# purpose. Each is skipped with its reason, and what it protects is checked by a
+# fork test where it matters (tests/test_fork_ota_auth.py for the uploads).
+_FORK_DESIGN_TESTS = {
+    # The upload tries the address the device last pushed from first (update.py,
+    # _ota_host_candidates), so the single mocked host is not the first request.
+    "tests/test_device_auth.py::test_firmware_upload_carries_the_token":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_auth.py::test_refused_firmware_upload_asks_and_does_not_fall_back":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_auth.py::test_refused_legacy_upload_asks_too":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_tls.py::test_firmware_upload_goes_to_the_kept_certificate":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_tls.py::test_firmware_is_not_uploaded_to_another_certificate":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    # Counts unique ids containing "battery_"; the fork adds its own 12V and HV
+    # battery entities from /check_status.
+    "tests/test_battery_alerts.py::test_the_entities_come_with_the_keys_and_follow_the_pushes":
+        "fork has more battery_ entities (check_status)",
+    # Assumes upstream's 5 minute poll; the fork polls /check_status every 60 s,
+    # which is shorter than the staleness threshold.
+    "tests/test_sleep_requests.py::test_a_device_that_says_it_sleeps_has_no_time_to_run_out":
+        "fork polls every 60 s, upstream every 300 s",
+}
+
+
 def pytest_collection_modifyitems(config, items) -> None:
-    """Skip the stock-firmware tests listed above."""
+    """Skip the stock-firmware and fork-design tests listed above."""
     for item in items:
-        if item.nodeid.split("[")[0] in _STOCK_FIRMWARE_TESTS:
+        nodeid = item.nodeid.split("[")[0]
+        if nodeid in _STOCK_FIRMWARE_TESTS:
             item.add_marker(pytest.mark.skip(reason=_STOCK_FIRMWARE_REASON))
+        elif nodeid in _FORK_DESIGN_TESTS:
+            item.add_marker(pytest.mark.skip(reason=_FORK_DESIGN_TESTS[nodeid]))
 
 
 @pytest.fixture(autouse=True)
