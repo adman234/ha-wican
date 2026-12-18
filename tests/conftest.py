@@ -42,11 +42,41 @@ _STOCK_FIRMWARE_TESTS = {
 }
 
 
+# Fork: upstream tests whose setup does not hold for what this fork changed on
+# purpose. Each is skipped with its reason, and what it protects is checked by a
+# fork test where it matters (tests/test_fork_ota_auth.py for the uploads).
+_FORK_DESIGN_TESTS = {
+    # The upload tries the address the device last pushed from first (update.py,
+    # _ota_host_candidates), so the single mocked host is not the first request.
+    "tests/test_device_auth.py::test_firmware_upload_carries_the_token":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_auth.py::test_refused_firmware_upload_asks_and_does_not_fall_back":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_auth.py::test_refused_legacy_upload_asks_too":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_tls.py::test_firmware_upload_goes_to_the_kept_certificate":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    "tests/test_device_tls.py::test_firmware_is_not_uploaded_to_another_certificate":
+        "fork tries several device addresses; see test_fork_ota_auth.py",
+    # Counts unique ids containing "battery_"; the fork adds its own 12V and HV
+    # battery entities from /check_status.
+    "tests/test_battery_alerts.py::test_the_entities_come_with_the_keys_and_follow_the_pushes":
+        "fork has more battery_ entities (check_status)",
+    # Assumes upstream's 5 minute poll; the fork polls /check_status every 60 s,
+    # which is shorter than the staleness threshold.
+    "tests/test_sleep_requests.py::test_a_device_that_says_it_sleeps_has_no_time_to_run_out":
+        "fork polls every 60 s, upstream every 300 s",
+}
+
+
 def pytest_collection_modifyitems(config, items) -> None:
-    """Skip the stock-firmware tests listed above."""
+    """Skip the stock-firmware and fork-design tests listed above."""
     for item in items:
-        if item.nodeid.split("[")[0] in _STOCK_FIRMWARE_TESTS:
+        nodeid = item.nodeid.split("[")[0]
+        if nodeid in _STOCK_FIRMWARE_TESTS:
             item.add_marker(pytest.mark.skip(reason=_STOCK_FIRMWARE_REASON))
+        elif nodeid in _FORK_DESIGN_TESTS:
+            item.add_marker(pytest.mark.skip(reason=_FORK_DESIGN_TESTS[nodeid]))
 
 
 @pytest.fixture(autouse=True)
@@ -105,8 +135,18 @@ def mock_capability_probe() -> Generator[MagicMock]:
     support. V6-control tests reconfigure ``async_probe.return_value``. The
     real client class in custom_components.wican.api stays unpatched for
     its own unit tests.
+
+    The two questions about a device's certificate (device_tls.py) stay off
+    the network with it: the answer is "no https", which is every device
+    before firmware 6.0.0-beta.18. A test that overrides this fixture to
+    run the real client gets the real questions too, and answers them from
+    the device simulator.
     """
-    with patch("custom_components.wican.MeatPiApiClient") as client_cls:
+    with (
+        patch("custom_components.wican.MeatPiApiClient") as client_cls,
+        patch("custom_components.wican.async_read_certificate", return_value=None),
+        patch("custom_components.wican.async_says_https_off", return_value=False),
+    ):
         client_cls.return_value = AsyncMock()
         client_cls.return_value.async_probe.return_value = LEGACY_CAPABILITIES
         yield client_cls
@@ -132,6 +172,40 @@ def mock_webhook_registration(
         return_value=True,
     ) as register:
         yield register
+
+
+@pytest.fixture(autouse=True)
+def mock_auth_preflight(
+    request: pytest.FixtureRequest,
+) -> Generator[AsyncMock | None]:
+    """Keep the "does the device ask for a password" question off the network.
+
+    While a device is added the config flow asks it once whether it wants
+    its admin password (GitHub issue #1106). Unmocked, every flow test
+    would look up its test address. The answer here is "no", which is an
+    open device and what every flow was before. Tests of the question
+    itself opt out with ``@pytest.mark.real_auth_preflight`` and answer it
+    from the device simulator.
+
+    The question before it, "which certificate does the device show"
+    (firmware 6.0.0-beta.18, device_tls.py), is kept off the network the
+    same way: the answer here is "none", a device without https. The same
+    marker opts out of both.
+    """
+    if request.node.get_closest_marker("real_auth_preflight"):
+        yield None
+        return
+    with (
+        patch(
+            "custom_components.wican.config_flow._async_device_wants_password",
+            return_value=False,
+        ) as preflight,
+        patch(
+            "custom_components.wican.config_flow._async_learn_certificate",
+            return_value=None,
+        ),
+    ):
+        yield preflight
 
 
 @pytest.fixture(autouse=True)

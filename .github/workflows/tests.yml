@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch: # upstream-sync.yml starts it on the sync branch
 
 permissions:
   contents: read
