@@ -9,5 +9,9 @@ pytest-homeassistant-custom-component==0.13.375
 # run time; a test environment has it only when it is asked for here.
 # Keep it at the version Home Assistant's frontend manifest names.
 home-assistant-frontend==20261125.5
+# Home Assistant's Bluetooth library, at the version its bluetooth manifest names.
+# Unpinned, a newer one is installed that the test package above cannot patch.
+# Move it together with that package.
+habluetooth==7.1.2
 ruff==0.17.6
 mypy==2.4.1

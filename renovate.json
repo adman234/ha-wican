@@ -3,5 +3,12 @@
   "extends": [
     "local>adman234/renovate-config",
     "local>adman234/renovate-config:automerge"
+  ],
+  "packageRules": [
+    {
+      "description": "Stays at the version Home Assistant's bluetooth manifest names (requirements_test.txt)",
+      "matchPackageNames": ["habluetooth"],
+      "enabled": false
+    }
   ]
 }
