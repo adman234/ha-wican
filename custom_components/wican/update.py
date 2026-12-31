@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +55,27 @@ async def async_setup_entry(
 ) -> None:
     """Set up WiCAN update entity."""
     async_add_entities([WiCANUpdateEntity(entry)])
+
+
+def firmware_kind(name: Any) -> str:
+    """Return the board a hardware version or a firmware file name stands for.
+
+    Devices report "WiCAN-OBD", "WiCAN-EB-FD", ...; release files are named
+    wican-fw_<board>_<version>.bin. Each board needs exactly its own file, so
+    a board without one gets an error rather than another board's firmware.
+    """
+    text = str(name or "").lower()
+    if "pro" in re.split(r"[^a-z0-9]+", text):
+        return "pro"
+    for board, words in (
+        ("eb-fd", ("eb-fd",)),
+        ("proto", ("proto", "custom")),  # renamed in 4.20_eb-1.0.0-rc.1
+        ("usb", ("usb",)),
+    ):
+        if any(word in text for word in words):
+            return board
+    # Every other device is an original WiCAN; a file has to say so.
+    return "obd" if "obd" in text or not text.endswith(".bin") else "unknown"
 
 
 class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
@@ -290,23 +312,18 @@ class WiCANUpdateEntity(WiCANEntity, UpdateEntity):
         hw_version = (
             status.get("hw_version") or self.config_entry.data.get("hw_version", "")
         ).lower()
-        # Preconditioning releases carry two assets:
-        # - wican-fw_obd_*.bin     WiCAN original (esp32c3)
-        # - wican-fw_custom_*.bin  customised MITM board (esp32s3)
-        wants_custom = "custom" in hw_version
-        firmware_asset = None
-        for asset in assets:
-            name = asset.get("name", "").lower()
-            if not name.endswith(".bin"):
-                continue
-
-            has_custom = "custom" in name
-            if has_custom == wants_custom:
-                firmware_asset = asset
-                break
+        device_type = firmware_kind(hw_version)
+        firmware_asset = next(
+            (
+                asset
+                for asset in assets
+                if str(asset.get("name", "")).lower().endswith(".bin")
+                and firmware_kind(asset.get("name")) == device_type
+            ),
+            None,
+        )
 
         if not firmware_asset:
-            device_type = "custom" if wants_custom else "OBD"
             raise FirmwareVersionNotFoundError(
                 f"No {device_type} firmware found in release {version}",
             )
