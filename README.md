@@ -30,8 +30,8 @@ and keeps the changes below on top of it.
   [L1Z3/wicant-i-precondition](https://github.com/L1Z3/wicant-i-precondition/releases),
   prereleases included, instead of stock meatPi firmware, which would remove
   preconditioning if installed. It reads the installed version from `git_version`,
-  offers nothing on a branch build, and picks the custom or OBD asset to match the
-  hardware. Upstream's "firmware too old" repair is turned off, since it points at
+  offers nothing on a branch build, and picks the release file made for the board
+  (OBD, EB-FD or the prototype); a board without its own file is refused. Upstream's "firmware too old" repair is turned off, since it points at
   stock firmware.
 - **Follows DHCP moves.** A configured device that takes a new DHCP lease gets its
   stored address updated, and a firmware upload tries every known address in turn.
